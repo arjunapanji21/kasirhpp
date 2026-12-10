@@ -61,7 +61,10 @@ jobs:
         run: npm ci
 
       - name: Rust Core tests
-        run: cargo test --manifest-path ../crates/kasir-core/Cargo.toml
+        # defaults.run.working-directory is apps/kasirhpp, so a relative
+        # ../crates/... path would wrongly resolve under apps/. Use the
+        # absolute workspace path instead.
+        run: cargo test --manifest-path ${{ github.workspace }}/crates/kasir-core/Cargo.toml
 
       - name: Build frontend
         run: npm run build
@@ -79,5 +82,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: kasirhpp-debug-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/debug/*.apk
+          # upload-artifact paths resolve from the repo root, NOT from
+          # defaults.run.working-directory — keep the apps/ prefix.
+          path: apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
