@@ -1,0 +1,883 @@
+// Produk & HPP (M2): master bahan baku, produk, dan resep BOM dengan HPP
+// riil live. Semua angka datang dari IPC Rust; halaman ini tidak pernah
+// mengarang produk, harga, atau HPP. Produk tanpa resep ditandai jujur
+// sebagai TANPA RESEP sampai pengguna mengisi resepnya.
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  ChevronRight,
+  Layers,
+  Package,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
+import { formatRupiah, parseRupiahInput } from "../lib/format";
+import {
+  hppListCategories,
+  hppListMaterials,
+  hppListProducts,
+  hppUpsertMaterial,
+  hppUpsertProductRecipe,
+} from "../lib/ipc";
+import type {
+  ProductCategory,
+  ProductRecipeInput,
+  ProductWithHpp,
+  RawMaterial,
+  RawMaterialInput,
+} from "../../../../packages/shared/src/index";
+
+type Segment = "materials" | "products";
+
+function formatQty(qty: number): string {
+  return Number.parseFloat(qty.toFixed(2)).toString();
+}
+
+function Pill({ tone, label }: { tone: "profit" | "warning" | "muted"; label: string }) {
+  const toneClass =
+    tone === "profit"
+      ? "text-status-profit"
+      : tone === "warning"
+        ? "text-status-warning"
+        : "text-text-secondary";
+  return (
+    <span
+      className={`inline-block rounded-full bg-bg-subtle px-2.5 py-1 text-[11px] font-semibold uppercase leading-3.5 tracking-wide ${toneClass}`}
+    >
+      {label}
+    </span>
+  );
+}
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="block">
+      <span className="text-xs font-semibold leading-4 text-text-secondary">{label}</span>
+      <span className="mt-1 block">{children}</span>
+    </label>
+  );
+}
+
+const inputClass =
+  "min-h-12 w-full rounded-xl border border-border-subtle bg-bg-surface px-3 text-sm font-medium text-text-primary outline-none focus:border-brand-primary";
+
+function RupiahField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <Field label={label}>
+      <span className="flex min-h-12 items-center rounded-xl border border-border-subtle bg-bg-surface focus-within:border-brand-primary">
+        <span className="pl-3 text-sm font-medium text-text-secondary">Rp</span>
+        <input
+          type="text"
+          inputMode="numeric"
+          value={value === 0 ? "" : String(value)}
+          onChange={(e) => onChange(parseRupiahInput(e.target.value))}
+          placeholder="0"
+          aria-label={label}
+          className="numeric w-full bg-transparent px-2 text-sm font-medium text-text-primary outline-none"
+        />
+      </span>
+    </Field>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Material form
+// ---------------------------------------------------------------------------
+
+function MaterialForm({
+  initial,
+  onCancel,
+  onSaved,
+}: {
+  initial?: RawMaterial;
+  onCancel: () => void;
+  onSaved: () => void;
+}) {
+  const [sku, setSku] = useState(initial?.sku ?? "");
+  const [name, setName] = useState(initial?.name ?? "");
+  const [purchaseUnit, setPurchaseUnit] = useState(initial?.purchaseUnitLabel ?? "");
+  const [baseUnit, setBaseUnit] = useState(initial?.baseUnitLabel ?? "");
+  const [conversionFactor, setConversionFactor] = useState(
+    initial ? String(initial.conversionFactor) : "",
+  );
+  const [minStock, setMinStock] = useState(
+    initial ? String(initial.minStockBaseQty) : "",
+  );
+  const [unitCost, setUnitCost] = useState(initial?.currentUnitCost ?? 0);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const factor = Number.parseFloat(conversionFactor);
+    const min = minStock === "" ? 0 : Number.parseFloat(minStock);
+    if (sku.trim() === "" || name.trim() === "") {
+      setFormError("SKU dan nama bahan harus diisi.");
+      return;
+    }
+    if (!Number.isFinite(factor) || factor <= 0) {
+      setFormError("Faktor konversi harus lebih dari 0.");
+      return;
+    }
+    if (!Number.isFinite(min) || min < 0) {
+      setFormError("Batas minimum stok tidak boleh negatif.");
+      return;
+    }
+    setSaving(true);
+    setFormError(null);
+    const input: RawMaterialInput = {
+      materialId: initial?.id,
+      sku: sku.trim(),
+      name: name.trim(),
+      purchaseUnitLabel: purchaseUnit.trim(),
+      baseUnitLabel: baseUnit.trim(),
+      conversionFactor: factor,
+      minStockBaseQty: min,
+      currentUnitCost: unitCost,
+    };
+    try {
+      await hppUpsertMaterial(input);
+      onSaved();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Tidak dapat menyimpan bahan baku.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4 px-4 pt-2">
+      <div className="flex items-center justify-between">
+        <h2 className="text-[15px] font-bold leading-6">
+          {initial ? "Ubah Bahan Baku" : "Tambah Bahan Baku"}
+        </h2>
+        <button
+          type="button"
+          onClick={onCancel}
+          aria-label="Tutup formulir"
+          className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
+        >
+          <X className="h-5 w-5" strokeWidth={1.75} aria-hidden />
+        </button>
+      </div>
+      {initial && (
+        <p className="text-sm font-medium leading-5 text-text-secondary">
+          Stok saat ini{" "}
+          <span className="numeric font-semibold text-text-primary">
+            {formatQty(initial.stockBaseQty)} {initial.baseUnitLabel}
+          </span>
+          . Stok hanya berubah lewat nota belanja bahan (M3), bukan dari
+          formulir ini.
+        </p>
+      )}
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="SKU">
+          <input
+            type="text"
+            value={sku}
+            onChange={(e) => setSku(e.target.value)}
+            placeholder="BR-001"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Nama Bahan">
+          <input
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Roti Tawar Kupas"
+            className={inputClass}
+          />
+        </Field>
+      </div>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Satuan Beli">
+          <input
+            type="text"
+            value={purchaseUnit}
+            onChange={(e) => setPurchaseUnit(e.target.value)}
+            placeholder="Pack"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Satuan Pakai Resep">
+          <input
+            type="text"
+            value={baseUnit}
+            onChange={(e) => setBaseUnit(e.target.value)}
+            placeholder="lembar"
+            className={inputClass}
+          />
+        </Field>
+      </div>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Faktor Konversi">
+          <input
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="any"
+            value={conversionFactor}
+            onChange={(e) => setConversionFactor(e.target.value)}
+            placeholder="10"
+            aria-label="Faktor konversi, contoh 10 lembar per Pack"
+            className={`${inputClass} numeric`}
+          />
+        </Field>
+        <Field label="Batas Minimum Stok">
+          <input
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="any"
+            value={minStock}
+            onChange={(e) => setMinStock(e.target.value)}
+            placeholder="0"
+            className={`${inputClass} numeric`}
+          />
+        </Field>
+      </div>
+      <RupiahField
+        label="Harga Satuan Saat Ini (per satuan dasar)"
+        value={unitCost}
+        onChange={setUnitCost}
+      />
+      <p className="text-xs leading-4 text-text-secondary">
+        1 {purchaseUnit.trim() || "satuan beli"} ={" "}
+        {conversionFactor === "" ? "?" : conversionFactor}{" "}
+        {baseUnit.trim() || "satuan dasar"}. Harga satuan dipakai menghitung HPP
+        semua produk yang memakai bahan ini.
+      </p>
+      {formError && (
+        <p role="alert" className="text-sm font-medium leading-5 text-status-danger">
+          {formError}
+        </p>
+      )}
+      <button
+        type="submit"
+        disabled={saving}
+        className="min-h-12 w-full rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary disabled:opacity-60"
+      >
+        {saving ? "Menyimpan…" : "Simpan Bahan"}
+      </button>
+    </form>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Product editor (BOM + production cost)
+// ---------------------------------------------------------------------------
+
+interface DraftLine {
+  key: number;
+  materialId: string;
+  usageQty: string;
+}
+
+function ProductEditor({
+  initial,
+  materials,
+  categories,
+  onCancel,
+  onSaved,
+}: {
+  initial?: ProductWithHpp;
+  materials: RawMaterial[];
+  categories: ProductCategory[];
+  onCancel: () => void;
+  onSaved: () => void;
+}) {
+  const [name, setName] = useState(initial?.name ?? "");
+  const [sku, setSku] = useState(initial?.sku ?? "");
+  const [categoryId, setCategoryId] = useState(
+    initial?.categoryId ?? categories[0]?.id ?? "",
+  );
+  const [sellingPrice, setSellingPrice] = useState(initial?.sellingPrice ?? 0);
+  const [unitProductionCost, setUnitProductionCost] = useState(
+    initial?.unitProductionCost ?? 0,
+  );
+  const [lines, setLines] = useState<DraftLine[]>(() =>
+    (initial?.recipe ?? []).map((line, index) => ({
+      key: index,
+      materialId: line.materialId,
+      usageQty: String(line.usageBaseQty),
+    })),
+  );
+  const [nextKey, setNextKey] = useState((initial?.recipe ?? []).length);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Live preview uses the same formula as Rust (DESIGN.md §3.1): each
+  // recipe line is ceiled, then the production cost is added.
+  const preview = useMemo(() => {
+    let materialHpp = 0;
+    for (const line of lines) {
+      const material = materials.find((m) => m.id === line.materialId);
+      const qty = Number.parseFloat(line.usageQty);
+      if (!material || !Number.isFinite(qty) || qty <= 0) continue;
+      materialHpp += Math.ceil(qty * material.currentUnitCost);
+    }
+    const totalHpp = materialHpp + unitProductionCost;
+    const profit = sellingPrice - totalHpp;
+    const margin =
+      sellingPrice > 0 ? Math.trunc(((sellingPrice - totalHpp) * 100) / sellingPrice) : 0;
+    return { materialHpp, totalHpp, profit, margin, lowMargin: margin < 20 };
+  }, [lines, materials, sellingPrice, unitProductionCost]);
+
+  function addLine() {
+    const used = new Set(lines.map((l) => l.materialId));
+    const firstFree = materials.find((m) => !used.has(m.id));
+    if (!firstFree) {
+      setFormError("Semua bahan sudah ada di resep. Tambah bahan baru dulu di segmen Bahan Baku.");
+      return;
+    }
+    setLines((prev) => [...prev, { key: nextKey, materialId: firstFree.id, usageQty: "" }]);
+    setNextKey((k) => k + 1);
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (name.trim() === "" || sku.trim() === "") {
+      setFormError("Nama dan SKU produk harus diisi.");
+      return;
+    }
+    if (categoryId === "") {
+      setFormError("Pilih kategori produk.");
+      return;
+    }
+    const ingredients = [];
+    for (const line of lines) {
+      const qty = Number.parseFloat(line.usageQty);
+      if (line.materialId === "" || !Number.isFinite(qty) || qty <= 0) {
+        setFormError("Setiap baris resep harus memilih bahan dan jumlah pakai lebih dari 0.");
+        return;
+      }
+      ingredients.push({ materialId: line.materialId, usageQty: qty });
+    }
+    setSaving(true);
+    setFormError(null);
+    const input: ProductRecipeInput = {
+      productId: initial?.id,
+      sku: sku.trim(),
+      name: name.trim(),
+      categoryId,
+      sellingPrice,
+      unitProductionCost,
+      ingredients,
+    };
+    try {
+      await hppUpsertProductRecipe(input);
+      onSaved();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Tidak dapat menyimpan produk.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4 px-4 pt-2">
+      <div className="flex items-center justify-between">
+        <h2 className="text-[15px] font-bold leading-6">
+          {initial ? "Ubah Produk & Resep" : "Tambah Produk"}
+        </h2>
+        <button
+          type="button"
+          onClick={onCancel}
+          aria-label="Tutup editor produk"
+          className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
+        >
+          <X className="h-5 w-5" strokeWidth={1.75} aria-hidden />
+        </button>
+      </div>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Nama Produk">
+          <input
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Roti Bakar Cokelat"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="SKU">
+          <input
+            type="text"
+            value={sku}
+            onChange={(e) => setSku(e.target.value)}
+            placeholder="RB-001"
+            className={inputClass}
+          />
+        </Field>
+      </div>
+      <Field label="Kategori">
+        <select
+          value={categoryId}
+          onChange={(e) => setCategoryId(e.target.value)}
+          className={inputClass}
+        >
+          {categories.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <div className="grid grid-cols-2 gap-3">
+        <RupiahField label="Harga Jual" value={sellingPrice} onChange={setSellingPrice} />
+        <RupiahField
+          label="Biaya Pembuatan per Pcs"
+          value={unitProductionCost}
+          onChange={setUnitProductionCost}
+        />
+      </div>
+
+      <div>
+        <div className="flex items-center justify-between">
+          <h3 className="text-[15px] font-semibold leading-6">Komposisi Resep (per 1 pcs)</h3>
+          <button
+            type="button"
+            onClick={addLine}
+            className="flex min-h-12 items-center gap-1 rounded-xl border border-border-subtle bg-bg-surface px-3 text-sm font-semibold text-brand-primary"
+          >
+            <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+            Tambah Bahan
+          </button>
+        </div>
+        {lines.length === 0 ? (
+          <p className="mt-2 text-sm font-medium leading-5 text-text-secondary">
+            Belum ada bahan di resep. Produk tanpa resep hanya menghitung biaya
+            pembuatan sebagai HPP.
+          </p>
+        ) : (
+          <ul className="mt-2 flex flex-col gap-2">
+            {lines.map((line, index) => {
+              const material = materials.find((m) => m.id === line.materialId);
+              const usedElsewhere = new Set(
+                lines.filter((_, i) => i !== index).map((l) => l.materialId),
+              );
+              return (
+                <li
+                  key={line.key}
+                  className="rounded-xl border border-border-subtle bg-bg-surface p-3"
+                >
+                  <div className="flex gap-2">
+                    <select
+                      value={line.materialId}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((l, i) =>
+                            i === index ? { ...l, materialId: e.target.value } : l,
+                          ),
+                        )
+                      }
+                      aria-label="Bahan baku"
+                      className={`${inputClass} min-w-0 flex-1`}
+                    >
+                      {materials
+                        .filter((m) => m.id === line.materialId || !usedElsewhere.has(m.id))
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.baseUnitLabel})
+                          </option>
+                        ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLines((prev) => prev.filter((_, i) => i !== index))
+                      }
+                      aria-label="Hapus baris resep"
+                      className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface text-status-danger"
+                    >
+                      <Trash2 className="h-5 w-5" strokeWidth={1.75} aria-hidden />
+                    </button>
+                  </div>
+                  <div className="mt-2 flex items-center gap-2">
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="any"
+                      value={line.usageQty}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((l, i) =>
+                            i === index ? { ...l, usageQty: e.target.value } : l,
+                          ),
+                        )
+                      }
+                      placeholder="Jumlah pakai"
+                      aria-label={`Jumlah pakai ${material?.name ?? "bahan"}`}
+                      className={`${inputClass} numeric min-w-0 flex-1`}
+                    />
+                    <span className="shrink-0 text-sm font-medium text-text-secondary">
+                      {material?.baseUnitLabel ?? ""}
+                    </span>
+                    {material && line.usageQty !== "" && (
+                      <span className="numeric shrink-0 text-sm font-semibold">
+                        {formatRupiah(
+                          Math.ceil(Number.parseFloat(line.usageQty || "0") * material.currentUnitCost),
+                        )}
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      <div className="rounded-xl border border-border-subtle bg-bg-surface p-4">
+        <h3 className="text-[15px] font-semibold leading-6">Ringkasan HPP</h3>
+        <dl className="mt-2 flex flex-col gap-1.5 text-sm leading-5">
+          <div className="flex justify-between">
+            <dt className="font-medium text-text-secondary">HPP Bahan Baku</dt>
+            <dd className="numeric font-semibold">{formatRupiah(preview.materialHpp)}</dd>
+          </div>
+          <div className="flex justify-between">
+            <dt className="font-medium text-text-secondary">Biaya Pembuatan per Pcs</dt>
+            <dd className="numeric font-semibold">{formatRupiah(unitProductionCost)}</dd>
+          </div>
+          <div className="flex justify-between border-t border-border-subtle pt-1.5">
+            <dt className="font-semibold">HPP Riil Total</dt>
+            <dd className="numeric font-bold">{formatRupiah(preview.totalHpp)}</dd>
+          </div>
+          <div className="flex justify-between">
+            <dt className="font-medium text-text-secondary">Laba Kotor</dt>
+            <dd className="numeric font-semibold">{formatRupiah(preview.profit)}</dd>
+          </div>
+          <div className="flex items-center justify-between">
+            <dt className="font-medium text-text-secondary">Margin</dt>
+            <dd className="flex items-center gap-2">
+              <span className="numeric font-semibold">{preview.margin}%</span>
+              <Pill
+                tone={lines.length === 0 ? "muted" : preview.lowMargin ? "warning" : "profit"}
+                label={
+                  lines.length === 0 ? "Tanpa Resep" : preview.lowMargin ? "Low Margin" : "Profit"
+                }
+              />
+            </dd>
+          </div>
+        </dl>
+      </div>
+
+      {formError && (
+        <p role="alert" className="text-sm font-medium leading-5 text-status-danger">
+          {formError}
+        </p>
+      )}
+      <button
+        type="submit"
+        disabled={saving}
+        className="min-h-12 w-full rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary disabled:opacity-60"
+      >
+        {saving ? "Menyimpan…" : "Simpan Produk & Resep"}
+      </button>
+    </form>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Page
+// ---------------------------------------------------------------------------
+
+export default function ProductsPage() {
+  const [segment, setSegment] = useState<Segment>("products");
+  const [materials, setMaterials] = useState<RawMaterial[] | null>(null);
+  const [products, setProducts] = useState<ProductWithHpp[] | null>(null);
+  const [categories, setCategories] = useState<ProductCategory[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editingMaterial, setEditingMaterial] = useState<RawMaterial | "new" | null>(null);
+  const [editingProduct, setEditingProduct] = useState<ProductWithHpp | "new" | null>(null);
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      const [m, p, c] = await Promise.all([
+        hppListMaterials(),
+        hppListProducts(),
+        hppListCategories(),
+      ]);
+      setMaterials(m);
+      setProducts(p);
+      setCategories(c);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Tidak dapat memuat data produk.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const loading = materials === null || products === null || categories === null;
+
+  if (editingMaterial !== null) {
+    return (
+      <div className="pb-6 pt-6">
+        <MaterialForm
+          initial={editingMaterial === "new" ? undefined : editingMaterial}
+          onCancel={() => setEditingMaterial(null)}
+          onSaved={() => {
+            setEditingMaterial(null);
+            void load();
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (editingProduct !== null) {
+    return (
+      <div className="pb-6 pt-6">
+        <ProductEditor
+          initial={editingProduct === "new" ? undefined : editingProduct}
+          materials={materials ?? []}
+          categories={categories ?? []}
+          onCancel={() => setEditingProduct(null)}
+          onSaved={() => {
+            setEditingProduct(null);
+            void load();
+          }}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-4 px-4 pt-6">
+      <div>
+        <h1 className="text-xl font-bold leading-7">Produk & HPP</h1>
+        <p className="mt-1 text-sm font-medium leading-5 text-text-secondary">
+          Bahan baku, resep produk, dan HPP riil per pcs beserta margin.
+        </p>
+      </div>
+
+      <div
+        role="tablist"
+        aria-label="Segmen Produk dan HPP"
+        className="flex rounded-xl border border-border-subtle bg-bg-surface p-1"
+      >
+        {(
+          [
+            { id: "products", label: "Produk Jual" },
+            { id: "materials", label: "Bahan Baku" },
+          ] as Array<{ id: Segment; label: string }>
+        ).map(({ id, label }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={segment === id}
+            onClick={() => setSegment(id)}
+            className={`min-h-12 flex-1 rounded-lg text-sm font-semibold ${
+              segment === id ? "bg-brand-primary text-brand-on-primary" : "text-text-secondary"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {error && (
+        <p role="alert" className="text-sm font-medium leading-5 text-status-danger">
+          {error}
+        </p>
+      )}
+
+      {loading ? (
+        <div className="flex flex-col gap-3" aria-label="Memuat data">
+          <div className="h-24 animate-pulse rounded-xl bg-bg-subtle" />
+          <div className="h-24 animate-pulse rounded-xl bg-bg-subtle" />
+          <div className="h-24 animate-pulse rounded-xl bg-bg-subtle" />
+        </div>
+      ) : segment === "materials" ? (
+        <>
+          <button
+            type="button"
+            onClick={() => setEditingMaterial("new")}
+            className="flex min-h-12 w-full items-center justify-center gap-1 rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary"
+          >
+            <Plus className="h-5 w-5" strokeWidth={1.75} aria-hidden />
+            Tambah Bahan
+          </button>
+          {materials.length === 0 ? (
+            <div className="rounded-xl border border-border-subtle bg-bg-surface p-4">
+              <p className="text-sm font-semibold leading-5">Belum ada bahan baku</p>
+              <p className="mt-1 text-sm font-medium leading-5 text-text-secondary">
+                Daftarkan bahan baku dulu sebelum menyusun resep produk.
+              </p>
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-3">
+              {materials.map((m) => {
+                const lowStock = m.minStockBaseQty > 0 && m.stockBaseQty < m.minStockBaseQty;
+                return (
+                  <li key={m.id}>
+                    <button
+                      type="button"
+                      onClick={() => setEditingMaterial(m)}
+                      className="w-full rounded-xl border border-border-subtle bg-bg-surface p-4 text-left"
+                    >
+                      <span className="flex items-start justify-between gap-2">
+                        <span>
+                          <span className="block text-[15px] font-semibold leading-6">
+                            {m.name}
+                          </span>
+                          <span className="mt-0.5 block text-xs leading-4 text-text-secondary">
+                            {m.sku} · 1 {m.purchaseUnitLabel} = {formatQty(m.conversionFactor)}{" "}
+                            {m.baseUnitLabel}
+                          </span>
+                        </span>
+                        <ChevronRight
+                          className="mt-1 h-5 w-5 shrink-0 text-text-secondary"
+                          strokeWidth={1.75}
+                          aria-hidden
+                        />
+                      </span>
+                      <span className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sm leading-5">
+                          <span className="font-medium text-text-secondary">Stok </span>
+                          <span className="numeric font-semibold">
+                            {formatQty(m.stockBaseQty)} {m.baseUnitLabel}
+                          </span>
+                        </span>
+                        <span className="text-sm leading-5">
+                          <span className="font-medium text-text-secondary">Harga satuan </span>
+                          <span className="numeric font-semibold">
+                            {formatRupiah(m.currentUnitCost)}
+                          </span>
+                        </span>
+                        {lowStock && (
+                          <span className="flex items-center gap-1 text-status-warning">
+                            <AlertTriangle className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+                            <Pill tone="warning" label="Stok Rendah" />
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => setEditingProduct("new")}
+            disabled={materials.length === 0 && products.length === 0}
+            className="flex min-h-12 w-full items-center justify-center gap-1 rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary disabled:opacity-60"
+          >
+            <Plus className="h-5 w-5" strokeWidth={1.75} aria-hidden />
+            Tambah Produk
+          </button>
+          {materials.length === 0 && (
+            <p className="text-sm font-medium leading-5 text-text-secondary">
+              Produk membutuhkan bahan baku. Tambah bahan di segmen Bahan Baku
+              terlebih dahulu.
+            </p>
+          )}
+          {products.length === 0 ? (
+            <div className="rounded-xl border border-border-subtle bg-bg-surface p-4">
+              <p className="text-sm font-semibold leading-5">Belum ada produk</p>
+              <p className="mt-1 flex items-start gap-2 text-sm font-medium leading-5 text-text-secondary">
+                <Layers className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden />
+                Tambah produk pertama beserta resep dan biaya pembuatannya untuk
+                melihat HPP riil dan margin.
+              </p>
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-3">
+              {products.map((p) => (
+                <li key={p.id}>
+                  <button
+                    type="button"
+                    onClick={() => setEditingProduct(p)}
+                    className="w-full rounded-xl border border-border-subtle bg-bg-surface p-4 text-left"
+                  >
+                    <span className="flex items-start justify-between gap-2">
+                      <span>
+                        <span className="block text-[15px] font-semibold leading-6">
+                          {p.name}
+                        </span>
+                        <span className="mt-0.5 block text-xs leading-4 text-text-secondary">
+                          {p.sku} · {p.categoryName}
+                        </span>
+                      </span>
+                      <ChevronRight
+                        className="mt-1 h-5 w-5 shrink-0 text-text-secondary"
+                        strokeWidth={1.75}
+                        aria-hidden
+                      />
+                    </span>
+                    <span className="mt-3 grid grid-cols-2 gap-2 text-sm leading-5">
+                      <span>
+                        <span className="block font-medium text-text-secondary">Harga Jual</span>
+                        <span className="numeric font-semibold">
+                          {formatRupiah(p.sellingPrice)}
+                        </span>
+                      </span>
+                      <span>
+                        <span className="block font-medium text-text-secondary">HPP Riil</span>
+                        <span className="numeric font-semibold">
+                          {formatRupiah(p.totalHpp)}
+                        </span>
+                      </span>
+                      <span>
+                        <span className="block font-medium text-text-secondary">Laba Kotor</span>
+                        <span className="numeric font-semibold">
+                          {formatRupiah(p.grossProfit)}
+                        </span>
+                      </span>
+                      <span>
+                        <span className="block font-medium text-text-secondary">Margin</span>
+                        <span className="numeric font-semibold">{p.marginPct}%</span>
+                      </span>
+                    </span>
+                    <span className="mt-3 flex items-center gap-2">
+                      <Pill
+                        tone={
+                          p.recipe.length === 0
+                            ? "muted"
+                            : p.lowMargin
+                              ? "warning"
+                              : "profit"
+                        }
+                        label={
+                          p.recipe.length === 0
+                            ? "Tanpa Resep"
+                            : p.lowMargin
+                              ? "Low Margin"
+                              : "Profit"
+                        }
+                      />
+                      <span className="flex items-center gap-1 text-xs font-medium leading-4 text-text-secondary">
+                        <Package className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+                        {p.recipe.length === 0
+                          ? "Resep belum diisi"
+                          : `${p.recipe.length} bahan · ${formatRupiah(p.materialHpp)} bahan`}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
