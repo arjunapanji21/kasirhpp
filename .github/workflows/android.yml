@@ -42,12 +42,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # setup-android@v3 defaults `packages` to the obsolete `tools`
+      # package, which Google removed from the SDK repository — the step
+      # then fails with "Failed to find package 'tools'". `packages: ''`
+      # turns that install off; the next step installs exactly what the
+      # build targets.
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: ''
 
-      - name: Install Android NDK 27
+      - name: Install Android SDK packages + NDK 27
         run: |
-          echo "y" | sdkmanager "ndk;27.0.12077973" --sdk_root="$ANDROID_HOME"
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973" --sdk_root="$ANDROID_HOME"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Install frontend dependencies
