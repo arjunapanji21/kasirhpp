@@ -1,0 +1,76 @@
+# KasirHPP — Android APK build (Tauri v2 Mobile)
+# Runs on every push to main and on manual dispatch.
+# Builds the debug APK and uploads it as an artifact.
+# Release signing (.apk signed) is a later step: it needs a release
+# keystore stored as GitHub Actions secrets (ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD).
+
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/kasirhpp
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/kasirhpp/package-lock.json
+
+      - name: Setup Rust (stable + Android target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27
+        run: |
+          echo "y" | sdkmanager "ndk;27.0.12077973" --sdk_root="$ANDROID_HOME"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Rust Core tests
+        run: cargo test --manifest-path ../crates/kasir-core/Cargo.toml
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Init Android project (first run only)
+        run: |
+          if [ ! -d src-tauri/gen/android ]; then
+            npx tauri android init
+          fi
+
+      - name: Build debug APK
+        run: npx tauri android build
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kasirhpp-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
