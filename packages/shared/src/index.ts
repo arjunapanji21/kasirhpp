@@ -143,6 +143,73 @@ export interface PosCheckoutInput {
   paymentMethod: PaymentMethod;
   amountTendered: number;
   autoPrintReceipt: boolean;
+  // Idempotency key: a retried commit with the same id returns the
+  // original sale instead of posting a duplicate (FR-POS-03). The
+  // frontend generates one UUID per checkout attempt and keeps it stable
+  // across retries of that same attempt.
+  clientRequestId: string;
+}
+
+export interface SaleItemDetail {
+  id: string;
+  productId: string;
+  productName: string;
+  qty: number;
+  unitPrice: number; // i64 Rupiah
+  unitHppSnapshot: number; // i64 Rupiah, frozen at sale time
+  lineTotal: number; // i64 Rupiah
+  lineHppTotal: number; // i64 Rupiah
+}
+
+export interface SaleDetail {
+  id: string;
+  receiptNumber: string;
+  saleDate: string; // ISO date
+  cashierId: string;
+  cashierName: string;
+  status: "COMPLETED" | "VOIDED";
+  subtotalAmount: number; // i64 Rupiah
+  discountAmount: number; // i64 Rupiah
+  grandTotalAmount: number; // i64 Rupiah
+  totalHppAmount: number; // i64 Rupiah
+  grossProfitAmount: number; // i64 Rupiah
+  paymentMethod: PaymentMethod;
+  amountTendered: number; // i64 Rupiah
+  changeAmount: number; // i64 Rupiah
+  voidReason: string | null;
+  voidedAt: string | null;
+  items: SaleItemDetail[];
+}
+
+export interface SaleSummary {
+  id: string;
+  receiptNumber: string;
+  saleDate: string; // ISO date
+  cashierName: string;
+  grandTotalAmount: number; // i64 Rupiah
+  totalHppAmount: number; // i64 Rupiah
+  paymentMethod: PaymentMethod;
+  status: "COMPLETED" | "VOIDED";
+  itemCount: number;
+  createdAt: string;
+}
+
+export interface PrintResult {
+  printed: boolean;
+  receiptNumber: string;
+  byteCount: number;
+}
+
+export interface ReceiptTextResult {
+  saleId: string;
+  receiptNumber: string;
+  paperWidthMm: number;
+  text: string;
+}
+
+export interface VoidSaleRequest {
+  saleId: string;
+  reason: string;
 }
 
 export interface PurchaseReceiptInput {
@@ -233,4 +300,176 @@ export interface OperationalExpense {
   amount: number; // i64 Rupiah
   notes?: string | null;
   createdAt: string;
+}
+
+// Laporan Keuangan (M5): semua angka dibaca dari baris jurnal saja
+// (DATABASE.md §1.2) — tidak pernah dihitung ulang dari tabel
+// penjualan/belanja/biaya. Uang i64 Rupiah; margin persen bulat.
+
+export interface ExpenseLine {
+  accountCode: string;
+  accountName: string;
+  amount: number; // i64 Rupiah
+}
+
+export interface ProfitLossReport {
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  grossSales: number; // i64 Rupiah
+  discounts: number; // i64 Rupiah
+  netRevenue: number; // i64 Rupiah
+  cogs: number; // i64 Rupiah
+  grossProfit: number; // i64 Rupiah
+  grossMarginPct: number; // persen bulat
+  overhead: ExpenseLine[];
+  totalOverhead: number; // i64 Rupiah
+  netProfit: number; // i64 Rupiah
+  netMarginPct: number; // persen bulat
+  journalCount: number;
+}
+
+export interface CashFlowRow {
+  sourceType: string;
+  sourceLabel: string;
+  category: "OPERATING" | "FINANCING";
+  inflow: number; // i64 Rupiah
+  outflow: number; // i64 Rupiah
+  netFlow: number; // i64 Rupiah
+  journalCount: number;
+}
+
+export interface CashAccountBalance {
+  accountCode: "1101" | "1102";
+  accountName: string;
+  opening: number; // i64 Rupiah
+  inflow: number; // i64 Rupiah
+  outflow: number; // i64 Rupiah
+  closing: number; // i64 Rupiah
+}
+
+export interface CashFlowReport {
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  openingCash: number; // i64 Rupiah
+  closingCash: number; // i64 Rupiah
+  accounts: CashAccountBalance[];
+  rows: CashFlowRow[];
+  totalInflow: number; // i64 Rupiah
+  totalOutflow: number; // i64 Rupiah
+  netFlow: number; // i64 Rupiah
+}
+
+export interface BalanceSheetRow {
+  accountCode: string;
+  accountName: string;
+  balance: number; // i64 Rupiah, arah saldo normal akun
+}
+
+export interface BalanceSheetReport {
+  asOfDate: string; // YYYY-MM-DD
+  assets: BalanceSheetRow[];
+  totalAssets: number; // i64 Rupiah
+  liabilities: BalanceSheetRow[];
+  totalLiabilities: number; // i64 Rupiah
+  equityAccounts: BalanceSheetRow[];
+  retainedEarnings: number; // i64 Rupiah
+  currentPeriodProfit: number; // i64 Rupiah
+  totalEquity: number; // i64 Rupiah
+  totalLiabilitiesAndEquity: number; // i64 Rupiah
+  balanced: boolean;
+  discrepancy: number; // i64 Rupiah, 0 bila seimbang
+}
+
+export type ReportKind = "profit_loss" | "cash_flow" | "balance_sheet";
+
+export interface ReportExportRequest {
+  reportKind: ReportKind;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  asOfDate: string; // YYYY-MM-DD
+}
+
+export interface ReportExportResult {
+  fileName: string;
+  csv: string;
+}
+
+// ---------------------------------------------------------------------------
+// M6: Backup & restore, licensing, staff (FR-BAK-01..03, FR-LIC-01..03).
+// Mirror of the Rust structs in apps/kasirhpp/src-tauri/src/lib.rs.
+// ---------------------------------------------------------------------------
+
+export interface BackupExportRequest {
+  destinationUri: string;
+  customPassword?: string | null;
+  isPortable?: boolean;
+}
+
+export interface BackupExportResult {
+  fileName: string;
+  sha256: string;
+  exportedAt: string;
+  recordCounts: Record<string, number>;
+  isPortable: boolean;
+}
+
+export interface BackupArchiveRequest {
+  sourceUri: string;
+  customPassword?: string | null;
+}
+
+export interface BackupManifestInfo {
+  schemaVersion: number;
+  appVersion: string;
+  exportedAt: string;
+  storeName: string;
+  isPortable: boolean;
+  recordCounts: Record<string, number>;
+}
+
+export interface BackupRestoreResult {
+  restoredAt: string;
+  storeName: string;
+  recordCounts: Record<string, number>;
+  rollbackFile: string | null;
+}
+
+export interface BackupHistoryRow {
+  id: string;
+  actionType: "EXPORT" | "IMPORT";
+  fileName: string;
+  sha256Checksum: string;
+  isPasswordProtected: boolean;
+  createdAt: string;
+  performedByName: string | null;
+}
+
+export interface BackupStatus {
+  lastBackupAt: string | null;
+  daysSinceBackup: number | null;
+  needsReminder: boolean;
+  history: BackupHistoryRow[];
+}
+
+export interface StaffUser {
+  id: string;
+  fullName: string;
+  role: Role;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface StaffCreateRequest {
+  fullName: string;
+  pin: string;
+}
+
+export interface StaffSetActiveRequest {
+  userId: string;
+  isActive: boolean;
+}
+
+export interface StaffChangePinRequest {
+  userId: string;
+  newPin: string;
 }
