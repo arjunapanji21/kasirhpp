@@ -68,3 +68,18 @@ body {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
+
+/* Laporan (M5): saat mencetak, hanya isi laporan yang tercetak —
+   navigasi bawah dan tombol aksi disembunyikan. PDF dihasilkan lewat
+   dialog print sistem (Simpan sebagai PDF); aplikasi tidak membuat
+   file PDF sendiri. */
+@media print {
+  nav,
+  .no-print {
+    display: none !important;
+  }
+  /* Judul laporan di dalam area cetak hanya muncul saat mencetak. */
+  .print-only {
+    display: block !important;
+  }
+}
