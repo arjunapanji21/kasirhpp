@@ -6,22 +6,30 @@
 // onboarding flow. Business rules live in kasir-core; this file only routes,
 // validates input shape, and guards roles and tiers.
 // M1 scope: database init and onboarding are real. M2 (HPP and recipes) is
-// real as well, and so is M3 (purchase receipts and operational expenses).
-// Commands whose engines land in M4-M6 return NOT_IMPLEMENTED with the
-// milestone named, never fabricated results.
+// real as well, and so are M3 (purchase receipts and operational expenses),
+// M4 (POS checkout, void, and thermal receipt printing), M5 (financial
+// reports from journal lines), and M6 (backup & restore, licensing, staff
+// PIN management). Nothing returns NOT_IMPLEMENTED except the onboarding
+// sample-data toggle, which the docs never define.
 
 use kasir_core::{
-    auth, catalog, ledger, migrate, purchases, CoreError, ExpenseAccount, ExpenseTemplate,
-    JournalLine, JournalSource, OperationalExpense, OperationalExpenseInput,
-    PriceHistoryEntry, ProductRecipeInput, ProductWithHpp, PurchaseReceiptDetail,
-    PurchaseReceiptInput, PurchaseReceiptSummary, RawMaterial, RawMaterialInput,
+    auth, backup, catalog, ledger, license, migrate, purchases, receipt, reports, sales,
+    staff, CoreError, BackupExportInfo, BackupManifest, BackupRestoreInfo, ExpenseAccount,
+    ExpenseTemplate, JournalLine, JournalSource, LicensePayload, OperationalExpense,
+    OperationalExpenseInput, PriceHistoryEntry, ProductRecipeInput, ProductWithHpp,
+    PurchaseReceiptDetail, PurchaseReceiptInput, PurchaseReceiptSummary, RawMaterial,
+    RawMaterialInput, SaleCheckoutInput, SaleDetail, SaleSummary, StaffUser,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Instant;
 use tauri::Manager;
 
 const MAX_STAFF_FREE: i64 = 1;
+const MAX_STAFF_PRO: i64 = 10;
 
 // ---------------------------------------------------------------------------
 // IPC envelope (DESIGN.md §3.2)
@@ -93,6 +101,31 @@ fn core_error(e: CoreError) -> IpcError {
             code: IpcErrorCode::UnauthorizedPin,
             message,
         },
+        CoreError::InsufficientPayment { required, tendered } => IpcError {
+            code: IpcErrorCode::InsufficientPayment,
+            message: format!(
+                "Uang tunai kurang Rp {} dari total Rp {}.",
+                required - tendered,
+                required
+            ),
+        },
+        CoreError::PrinterUnavailable(message) => IpcError {
+            code: IpcErrorCode::PrinterDisconnected,
+            message,
+        },
+        CoreError::InvalidLicense(message) => IpcError {
+            code: IpcErrorCode::InvalidLicenseSignature,
+            message,
+        },
+        CoreError::ProLicenseRequired(message) => IpcError {
+            code: IpcErrorCode::ProLicenseRequired,
+            message,
+        },
+        CoreError::BackupCorrupt(message) => IpcError {
+            code: IpcErrorCode::BackupCorruptOrWrongPassword,
+            message,
+        },
+        CoreError::BackupFailed(message) => db_error(message),
         CoreError::Database(err) => db_error(err),
         other => db_error(other),
     }
@@ -158,39 +191,45 @@ pub struct LicenseActivateRequest {
 
 // ProductRecipeInput and RecipeIngredientInput come from kasir-core
 // (catalog.rs), PurchaseReceiptInput / PurchaseItemInput /
-// OperationalExpenseInput from kasir-core (purchases.rs), so the IPC
-// boundary and the engine share one shape.
+// OperationalExpenseInput from kasir-core (purchases.rs), and
+// SaleCheckoutInput from kasir-core (sales.rs), so the IPC boundary and
+// the engine share one shape.
 
+/// Request body for voiding a sale (FR-POS-04, P1). A reason is mandatory
+/// and is stored on the sale row; the sale is never deleted.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PosCheckoutInput {
-    #[allow(dead_code)]
-    pub items: Vec<PosCheckoutItem>,
-    #[allow(dead_code)]
-    pub discount_amount: i64,
-    #[allow(dead_code)]
-    pub payment_method: String,
-    #[allow(dead_code)]
-    pub amount_tendered: i64,
-    #[allow(dead_code)]
-    pub auto_print_receipt: bool,
+pub struct VoidSaleRequest {
+    pub sale_id: String,
+    pub reason: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// Result of a (re)print attempt. `printed` is true only when the bytes
+/// were handed to a connected printer; with no printer configured or
+/// reachable the command fails with PRINTER_DISCONNECTED instead.
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PosCheckoutItem {
-    #[allow(dead_code)]
-    pub product_id: String,
-    #[allow(dead_code)]
-    pub qty: i64,
-    #[allow(dead_code)]
-    pub unit_price: i64,
+pub struct PrintResult {
+    pub printed: bool,
+    pub receipt_number: String,
+    pub byte_count: i64,
+}
+
+/// Shareable plain-text receipt (digital fallback when no printer is
+/// available). The frontend shares this with navigator.share and falls
+/// back to the clipboard.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptTextResult {
+    pub sale_id: String,
+    pub receipt_number: String,
+    pub paper_width_mm: i64,
+    pub text: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintReceiptRequest {
-    #[allow(dead_code)]
     pub sale_id: String,
 }
 
@@ -213,19 +252,91 @@ pub struct BalanceSheetRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupExportRequest {
-    #[allow(dead_code)]
     pub destination_uri: String,
-    #[allow(dead_code)]
     pub custom_password: Option<String>,
+    /// True = portable export (recovery-seed key, no password). False =
+    /// password-protected export (default, recommended).
+    #[serde(default)]
+    pub is_portable: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupArchiveRequest {
-    #[allow(dead_code)]
     pub source_uri: String,
-    #[allow(dead_code)]
     pub custom_password: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExportResult {
+    pub file_name: String,
+    pub sha256: String,
+    pub exported_at: String,
+    pub record_counts: std::collections::BTreeMap<String, i64>,
+    pub is_portable: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupManifestInfo {
+    pub schema_version: i64,
+    pub app_version: String,
+    pub exported_at: String,
+    pub store_name: String,
+    pub is_portable: bool,
+    pub record_counts: std::collections::BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreResult {
+    pub restored_at: String,
+    pub store_name: String,
+    pub record_counts: std::collections::BTreeMap<String, i64>,
+    pub rollback_file: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupHistoryRow {
+    pub id: String,
+    pub action_type: String,
+    pub file_name: String,
+    pub sha256_checksum: String,
+    pub is_password_protected: bool,
+    pub created_at: String,
+    pub performed_by_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupStatus {
+    pub last_backup_at: Option<String>,
+    pub days_since_backup: Option<i64>,
+    pub needs_reminder: bool,
+    pub history: Vec<BackupHistoryRow>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaffCreateRequest {
+    pub full_name: String,
+    pub pin: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaffSetActiveRequest {
+    pub user_id: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaffChangePinRequest {
+    pub user_id: String,
+    pub new_pin: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -241,8 +352,69 @@ pub struct AppState {
     // In-memory session set by onboarding and by PIN login. The RBAC guard
     // reads it; a missing session means the app was just launched on a
     // single-owner device with no login gate yet (M1 flow), so the guard
-    // allows it. Mandatory login and cashier sessions land in M6.
+    // allows it. Cashier sessions land in M6.
     pub session: Mutex<Option<SessionContext>>,
+    // Full path of the live SQLite file. Needed by restore: the
+    // connection is swapped for a placeholder while the file is
+    // replaced on disk, then reopened.
+    pub db_path: PathBuf,
+    // The activated Pro license, if any (None = Free tier).
+    pub license: Mutex<Option<StoredLicense>>,
+    // Per-user PIN lockout counters (DESIGN.md §5.1). In-memory only —
+    // a restart clears them; see auth.rs for the rationale.
+    pub pin_lockouts: Mutex<HashMap<String, auth::PinLockout>>,
+}
+
+/// The license key as stored on this device, together with the verified
+/// payload and the activation time. This file is the local stand-in for
+/// the Android Keystore seal (FR-LIC-02): on a real device the license
+/// would be sealed in the Keystore; the file lives in the app data dir
+/// here. It contains the public key string, not a secret — but deleting
+/// it deactivates Pro, so the file is treated as device state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredLicense {
+    pub key: String,
+    pub payload: LicensePayload,
+    pub activated_at: String,
+}
+
+/// "PRO" when a valid license is stored, otherwise "FREE".
+fn current_tier(state: &AppState) -> &'static str {
+    match state.license.lock() {
+        Ok(guard) if guard.is_some() => "PRO",
+        _ => "FREE",
+    }
+}
+
+fn license_file_path(state: &AppState) -> PathBuf {
+    state
+        .db_path
+        .parent()
+        .map(|parent| parent.join("license.json"))
+        .unwrap_or_else(|| PathBuf::from("license.json"))
+}
+
+/// Load the stored license at startup. Any problem (missing file,
+/// tampered payload, bad signature) means Free — the app never refuses
+/// to start over a license file.
+fn load_stored_license(path: &PathBuf) -> Option<StoredLicense> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let stored: StoredLicense = serde_json::from_str(&text).ok()?;
+    match license::verify_license_test(&stored.key) {
+        Ok(payload) if payload.license_id == stored.payload.license_id => {
+            Some(StoredLicense { key: stored.key, payload, activated_at: stored.activated_at })
+        }
+        _ => None,
+    }
+}
+
+fn save_stored_license(path: &PathBuf, stored: &StoredLicense) -> Result<(), CoreError> {
+    let text = serde_json::to_string_pretty(stored)
+        .map_err(|err| CoreError::BackupFailed(format!("license file encoding failed: {err}")))?;
+    std::fs::write(path, text)
+        .map_err(|err| CoreError::BackupFailed(format!("license file write failed: {err}")))?;
+    Ok(())
 }
 
 fn lock_db<'a>(
@@ -391,10 +563,11 @@ fn onboarding_complete_setup(
 
 // ---------------------------------------------------------------------------
 // RBAC guard (DESIGN.md §1.2, §3.2). Cashier sessions may only use POS;
-// hpp_*, purchase_*, expense_*, report_* and backup_* are Owner-only.
-// The guard is real today for any stored session; the stored session
-// itself only exists after onboarding or PIN login, and mandatory login
-// gating plus cashier accounts land in M6.
+// hpp_*, purchase_*, expense_*, report_*, backup_* and staff_* are
+// Owner-only. The guard is real today for any stored session; the stored
+// session itself only exists after onboarding or PIN login. There is
+// still no mandatory login gate on app launch — that is a v1.0 gap,
+// recorded in PROJECT_PLAN.md M6.
 // ---------------------------------------------------------------------------
 
 fn require_owner(state: &tauri::State<AppState>, area: &str) -> Result<(), IpcError> {
@@ -414,7 +587,7 @@ fn require_owner(state: &tauri::State<AppState>, area: &str) -> Result<(), IpcEr
 }
 
 // Who a mutating command is recorded as: the logged-in session user, or —
-// on a single-owner device before the M6 login gate — the Owner account
+// on a single-owner device with no session — the Owner account
 // from the users table. Journals and receipts always need a created_by.
 fn resolve_actor(state: &tauri::State<AppState>, conn: &Connection) -> Result<String, IpcError> {
     if let Ok(session) = state.session.lock() {
@@ -439,11 +612,36 @@ fn set_session(state: &tauri::State<AppState>, ctx: SessionContext) {
     }
 }
 
+fn clear_session(state: &tauri::State<AppState>) {
+    if let Ok(mut session) = state.session.lock() {
+        *session = None;
+    }
+}
+
 #[tauri::command]
 fn auth_login_pin(
     state: tauri::State<AppState>,
     req: LoginPinRequest,
 ) -> IpcResult<SessionContext> {
+    // Lockout first, before any PIN check: a locked keypad never even
+    // verifies, so a brute force cannot spend attempts during the window.
+    let now = Instant::now();
+    {
+        let lockouts = state.pin_lockouts.lock().map_err(|_| {
+            db_error("PIN lockout state is unavailable. Restart the app and try again.")
+        })?;
+        if let Some(lockout) = lockouts.get(&req.user_id) {
+            if lockout.is_locked(now) {
+                return Err(IpcError {
+                    code: IpcErrorCode::UnauthorizedPin,
+                    message: format!(
+                        "Terlalu banyak percobaan PIN yang salah. Coba lagi dalam {} detik.",
+                        lockout.remaining_lockout_secs(now)
+                    ),
+                });
+            }
+        }
+    }
     let conn = lock_db(&state)?;
     let found: Result<(String, String, String, String), rusqlite::Error> = conn.query_row(
         "SELECT id, full_name, role, pin_hash FROM users WHERE id = ?1 AND is_active = 1",
@@ -460,6 +658,8 @@ fn auth_login_pin(
     let (user_id, full_name, role, pin_hash) = match found {
         Ok(row) => row,
         Err(rusqlite::Error::QueryReturnedNoRows) => {
+            // Unknown or deactivated account: same generic message as a
+            // wrong PIN, so a caller cannot tell which one it is.
             return Err(IpcError {
                 code: IpcErrorCode::UnauthorizedPin,
                 message: "PIN is incorrect.".to_string(),
@@ -468,43 +668,92 @@ fn auth_login_pin(
         Err(e) => return Err(db_error(e)),
     };
     if !auth::verify_pin(&req.pin, &pin_hash) {
-        // 5-attempt lockout with 30s cooldown (DESIGN.md §2.1) lands with
-        // staff management in M6; until then a wrong PIN simply fails.
+        // 5 consecutive failures lock the keypad for 30 seconds
+        // (DESIGN.md §5.1). Failures during a lockout do not extend it.
+        if let Ok(mut lockouts) = state.pin_lockouts.lock() {
+            lockouts.entry(user_id.clone()).or_default().record_failure(now);
+        }
         return Err(IpcError {
             code: IpcErrorCode::UnauthorizedPin,
             message: "PIN is incorrect.".to_string(),
         });
     }
+    if let Ok(mut lockouts) = state.pin_lockouts.lock() {
+        lockouts.entry(user_id.clone()).or_default().record_success();
+    }
     let session = SessionContext {
         user_id,
         full_name,
         role,
-        tier: "FREE".to_string(),
+        tier: current_tier(&state).to_string(),
     };
     set_session(&state, session.clone());
     ok(session)
 }
 
+/// End the current session. Used by the Settings session section so a
+/// Cashier can hand the device back to the Owner without restarting.
+#[tauri::command]
+fn auth_logout(state: tauri::State<AppState>) -> IpcResult<bool> {
+    clear_session(&state);
+    ok(true)
+}
+
 // ---------------------------------------------------------------------------
-// Licensing (M6; status default is real, activation is a stub)
+// Licensing (M6, real): offline Ed25519 activation (FR-LIC-01..03).
+// Verification uses the TEST public key (license.rs) until the owner
+// generates and embeds the production keypair at release time.
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn license_get_status() -> IpcResult<LicenseStatus> {
-    ok(LicenseStatus {
-        tier: "FREE".to_string(),
-        license_id: None,
-        holder_name: None,
-        activated_at: None,
-        max_staff_accounts: MAX_STAFF_FREE,
-    })
+fn license_get_status(state: tauri::State<AppState>) -> IpcResult<LicenseStatus> {
+    let is_pro = current_tier(&state) == "PRO";
+    let stored = state
+        .license
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    match stored {
+        Some(stored) if is_pro => ok(LicenseStatus {
+            tier: "PRO".to_string(),
+            license_id: Some(stored.payload.license_id),
+            holder_name: Some(stored.payload.holder),
+            activated_at: Some(stored.activated_at),
+            max_staff_accounts: MAX_STAFF_PRO,
+        }),
+        _ => ok(LicenseStatus {
+            tier: "FREE".to_string(),
+            license_id: None,
+            holder_name: None,
+            activated_at: None,
+            max_staff_accounts: MAX_STAFF_FREE,
+        }),
+    }
 }
 
 #[tauri::command]
 fn license_activate_key(
-    #[allow(unused_variables)] req: LicenseActivateRequest,
+    state: tauri::State<AppState>,
+    req: LicenseActivateRequest,
 ) -> IpcResult<LicenseStatus> {
-    Err(not_implemented("license_activate_key", "M6"))
+    require_owner(&state, "Aktivasi lisensi")?;
+    let key = req.license_key.trim().to_string();
+    let payload = license::verify_license_test(&key).map_err(core_error)?;
+    let conn = lock_db(&state)?;
+    let activated_at = now_iso(&conn)?;
+    let stored = StoredLicense { key, payload, activated_at: activated_at.clone() };
+    let path = license_file_path(&state);
+    save_stored_license(&path, &stored).map_err(core_error)?;
+    if let Ok(mut guard) = state.license.lock() {
+        *guard = Some(stored.clone());
+    }
+    ok(LicenseStatus {
+        tier: "PRO".to_string(),
+        license_id: Some(stored.payload.license_id),
+        holder_name: Some(stored.payload.holder),
+        activated_at: Some(stored.activated_at),
+        max_staff_accounts: MAX_STAFF_PRO,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -655,60 +904,518 @@ fn expense_templates_list(state: tauri::State<AppState>) -> IpcResult<Vec<Expens
     ok(templates)
 }
 
+/// Commit a sale at the POS (FR-POS-01..03, M4). Both Owner and Cashier
+/// sessions may sell — POS is the Cashier's job, so `require_owner` does
+/// NOT apply here (DESIGN.md §1.2). The sale is atomic in kasir-core:
+/// sale + items, recipe stock deduction, HPP snapshot, balanced journals,
+/// and idempotency on `client_request_id`.
 #[tauri::command]
-fn pos_commit_sale(
-    #[allow(unused_variables)] req: PosCheckoutInput,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("pos_commit_sale", "M4"))
+fn pos_commit_sale(state: tauri::State<AppState>, req: SaleCheckoutInput) -> IpcResult<SaleDetail> {
+    let mut conn = lock_db(&state)?;
+    let cashier = resolve_actor(&state, &conn)?;
+    let sale = sales::commit_sale(&mut conn, &req, &cashier).map_err(core_error)?;
+    ok(sale)
 }
 
+/// Void a sale (FR-POS-04, P1). Owner only in M4; the cashier-with-Owner-
+/// PIN override was planned for M6 but is out of M6 scope — it is a v1.0
+/// follow-up (PROJECT_PLAN.md M6). Stock and journals are reversed from
+/// the recorded movements; the sale is never deleted.
+#[tauri::command]
+fn pos_void_sale(state: tauri::State<AppState>, req: VoidSaleRequest) -> IpcResult<SaleDetail> {
+    require_owner(&state, "Penjualan")?;
+    let mut conn = lock_db(&state)?;
+    let cashier = resolve_actor(&state, &conn)?;
+    let sale = sales::void_sale(&mut conn, &req.sale_id, &req.reason, &cashier).map_err(core_error)?;
+    ok(sale)
+}
+
+/// List sales, newest first (POS history). Both Owner and Cashier may
+/// read; `limit` caps the rows returned (default 100, max 500).
+#[tauri::command]
+fn pos_list_sales(state: tauri::State<AppState>, limit: Option<i64>) -> IpcResult<Vec<SaleSummary>> {
+    let conn = lock_db(&state)?;
+    let limit = limit.unwrap_or(100).clamp(1, 500);
+    let sales_list = sales::list_sales(&conn, limit).map_err(core_error)?;
+    ok(sales_list)
+}
+
+/// One sale with its items, for the history detail view and reprint.
+#[tauri::command]
+fn pos_get_sale(state: tauri::State<AppState>, sale_id: String) -> IpcResult<SaleDetail> {
+    let conn = lock_db(&state)?;
+    let sale = sales::get_sale(&conn, &sale_id).map_err(core_error)?;
+    ok(sale)
+}
+
+/// Build the ESC/POS receipt bytes for a stored sale and hand them to the
+/// configured printer transport (FR-PRT-01..02). With no printer paired
+/// this build has no transport, so it fails with PRINTER_DISCONNECTED
+/// (DESIGN.md §3.2) instead of reporting a success that never happened.
+/// The frontend offers Bagikan (printer_receipt_text) as the fallback.
 #[tauri::command]
 fn printer_print_receipt(
-    #[allow(unused_variables)] req: PrintReceiptRequest,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("printer_print_receipt", "M4"))
+    state: tauri::State<AppState>,
+    req: PrintReceiptRequest,
+) -> IpcResult<PrintResult> {
+    let conn = lock_db(&state)?;
+    let data = receipt::build_receipt_data(&conn, &req.sale_id).map_err(core_error)?;
+    let bytes = receipt::encode_escpos(&receipt::format_receipt_lines(&data));
+    let byte_count = bytes.len() as i64;
+    let config = receipt::read_printer_config(&conn).map_err(core_error)?;
+    receipt::deliver_receipt_bytes(&bytes, &config).map_err(core_error)?;
+    ok(PrintResult { printed: true, receipt_number: data.receipt_number, byte_count })
+}
+
+/// Plain-text receipt for the digital share fallback (FR-PRT-02): the
+/// frontend sends this with navigator.share, clipboard as fallback.
+#[tauri::command]
+fn printer_receipt_text(
+    state: tauri::State<AppState>,
+    req: PrintReceiptRequest,
+) -> IpcResult<ReceiptTextResult> {
+    let conn = lock_db(&state)?;
+    let (data, text) = receipt::receipt_text_for_sale(&conn, &req.sale_id).map_err(core_error)?;
+    ok(ReceiptTextResult {
+        sale_id: req.sale_id,
+        receipt_number: data.receipt_number,
+        paper_width_mm: data.paper_width_mm,
+        text,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Reports (M5, real). All report_* commands are Owner-only (DESIGN.md
+// §1.2): a stored Cashier session is rejected at the boundary. Reports
+// read journal lines only — the figures always reconcile with the ledger.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportExportRequest {
+    pub report_kind: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub as_of_date: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportExportResult {
+    pub file_name: String,
+    pub csv: String,
 }
 
 #[tauri::command]
 fn report_get_profit_loss(
-    #[allow(unused_variables)] req: ReportRangeRequest,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("report_get_profit_loss", "M5"))
+    state: tauri::State<AppState>,
+    req: ReportRangeRequest,
+) -> IpcResult<reports::ProfitLossReport> {
+    require_owner(&state, "Laporan")?;
+    let conn = lock_db(&state)?;
+    let report = reports::profit_loss(&conn, &req.start_date, &req.end_date).map_err(core_error)?;
+    ok(report)
 }
 
 #[tauri::command]
 fn report_get_cash_flow(
-    #[allow(unused_variables)] req: ReportRangeRequest,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("report_get_cash_flow", "M5"))
+    state: tauri::State<AppState>,
+    req: ReportRangeRequest,
+) -> IpcResult<reports::CashFlowReport> {
+    require_owner(&state, "Laporan")?;
+    let conn = lock_db(&state)?;
+    let report = reports::cash_flow(&conn, &req.start_date, &req.end_date).map_err(core_error)?;
+    ok(report)
 }
 
 #[tauri::command]
 fn report_get_balance_sheet(
-    #[allow(unused_variables)] req: BalanceSheetRequest,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("report_get_balance_sheet", "M5"))
+    state: tauri::State<AppState>,
+    req: BalanceSheetRequest,
+) -> IpcResult<reports::BalanceSheetReport> {
+    require_owner(&state, "Laporan")?;
+    let conn = lock_db(&state)?;
+    let report = reports::balance_sheet(&conn, &req.as_of_date).map_err(core_error)?;
+    ok(report)
+}
+
+#[tauri::command]
+fn report_export_csv(
+    state: tauri::State<AppState>,
+    req: ReportExportRequest,
+) -> IpcResult<ReportExportResult> {
+    require_owner(&state, "Laporan")?;
+    let conn = lock_db(&state)?;
+    let csv = reports::export_csv(
+        &conn,
+        &req.report_kind,
+        &req.start_date,
+        &req.end_date,
+        &req.as_of_date,
+    )
+    .map_err(core_error)?;
+    // File name carries the period so the CSV stays tabular (no title
+    // rows inside the file itself).
+    let file_name = match req.report_kind.as_str() {
+        "profit_loss" => format!(
+            "kasirhpp-laba-rugi-{}_{}.csv",
+            req.start_date, req.end_date
+        ),
+        "cash_flow" => format!(
+            "kasirhpp-arus-kas-{}_{}.csv",
+            req.start_date, req.end_date
+        ),
+        "balance_sheet" => format!("kasirhpp-neraca-{}.csv", req.as_of_date),
+        _ => "kasirhpp-laporan.csv".to_string(),
+    };
+    ok(ReportExportResult { file_name, csv })
+}
+
+// ---------------------------------------------------------------------------
+// Backup & restore (M6, real): AES-256-GCM .khpp.bak with SHA-256 manifest
+// (FR-BAK-01..03). Restore verifies the manifest and the staged snapshot
+// BEFORE touching the live database, and always keeps a pre-restore
+// rollback copy (kasirhpp_pre_restore.db) — a failed restore leaves the
+// current database untouched and reports the failure honestly.
+// ---------------------------------------------------------------------------
+
+/// Resolve the destination the user picked. A path ending in `.khpp.bak`
+/// is used as the file name; anything else is treated as a directory and
+/// a timestamped file name is generated inside it.
+fn resolve_backup_destination(conn: &Connection, destination_uri: &str) -> Result<PathBuf, IpcError> {
+    let raw = destination_uri.trim();
+    if raw.is_empty() {
+        return Err(db_error("Pilih lokasi tujuan untuk file backup."));
+    }
+    let path = PathBuf::from(raw);
+    if path.extension().and_then(|ext| ext.to_str()) == Some("bak") {
+        return Ok(path);
+    }
+    let stamp: String = conn
+        .query_row("SELECT strftime('%Y%m%d_%H%M', 'now')", [], |row| row.get(0))
+        .map_err(|e| db_error(e))?;
+    Ok(path.join(format!("KasirHPP_Backup_{stamp}.khpp.bak")))
+}
+
+fn record_backup_history(
+    conn: &Connection,
+    action_type: &str,
+    file_name: &str,
+    sha256_checksum: &str,
+    is_password_protected: bool,
+    performed_by: &str,
+) -> Result<(), IpcError> {
+    conn.execute(
+        "INSERT INTO backup_history (id, action_type, file_name, sha256_checksum, is_password_protected, performed_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            uuid::Uuid::new_v4().to_string(),
+            action_type,
+            file_name,
+            sha256_checksum,
+            if is_password_protected { 1 } else { 0 },
+            performed_by,
+        ],
+    )
+    .map_err(|e| db_error(e))?;
+    Ok(())
 }
 
 #[tauri::command]
 fn backup_export_archive(
-    #[allow(unused_variables)] req: BackupExportRequest,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("backup_export_archive", "M6"))
+    state: tauri::State<AppState>,
+    req: BackupExportRequest,
+) -> IpcResult<BackupExportResult> {
+    require_owner(&state, "Backup & Restore")?;
+    let mut conn = lock_db(&state)?;
+    let dest = resolve_backup_destination(&conn, &req.destination_uri)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                db_error(format!("cannot create backup directory: {err}"))
+            })?;
+        }
+    }
+    let actor = resolve_actor(&state, &conn)?;
+    // Portable means password-less by definition; a password-protected
+    // export needs a real password, otherwise the archive would silently
+    // fall back to the recovery seed.
+    let password = if req.is_portable {
+        None
+    } else {
+        match req.custom_password.as_deref() {
+            Some(p) if !p.trim().is_empty() => Some(p),
+            _ => {
+                return Err(db_error(
+                    "Masukkan kata sandi untuk backup, atau pilih ekspor portabel.",
+                ))
+            }
+        }
+    };
+    let info: BackupExportInfo = backup::export_backup(&mut conn, &dest, password)
+        .map_err(core_error)?;
+    let file_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("backup.khpp.bak")
+        .to_string();
+    record_backup_history(
+        &conn,
+        "EXPORT",
+        &file_name,
+        &info.sha256_checksum,
+        info.is_password_protected,
+        &actor,
+    )?;
+    conn.execute(
+        "UPDATE store_settings SET last_backup_at = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 1",
+        rusqlite::params![info.exported_at],
+    )
+    .map_err(|e| db_error(e))?;
+    ok(BackupExportResult {
+        file_name,
+        sha256: info.sha256_checksum,
+        exported_at: info.exported_at,
+        record_counts: info.record_counts,
+        is_portable: !info.is_password_protected,
+    })
 }
 
 #[tauri::command]
 fn backup_inspect_archive(
-    #[allow(unused_variables)] req: BackupArchiveRequest,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("backup_inspect_archive", "M6"))
+    state: tauri::State<AppState>,
+    req: BackupArchiveRequest,
+) -> IpcResult<BackupManifestInfo> {
+    require_owner(&state, "Backup & Restore")?;
+    let source = PathBuf::from(req.source_uri.trim());
+    let manifest: BackupManifest =
+        backup::inspect_backup(&source, req.custom_password.as_deref()).map_err(core_error)?;
+    ok(BackupManifestInfo {
+        schema_version: manifest.schema_version,
+        app_version: manifest.app_version,
+        exported_at: manifest.exported_at,
+        store_name: manifest.store_name,
+        is_portable: !manifest.is_password_protected,
+        record_counts: manifest.record_counts,
+    })
+}
+
+/// Reopen the live database after a restore (or after a failed restore
+/// that rolled the file back). The connection is swapped in place, so
+/// the app keeps working without a restart.
+fn reopen_db(state: &tauri::State<AppState>) -> Result<(), IpcError> {
+    let db_path = state.db_path.clone();
+    let mut conn = migrate::open_database(&db_path).map_err(core_error)?;
+    let version = migrate::run_migrations(&mut conn).map_err(core_error)?;
+    if version != 1 {
+        return Err(db_error(format!(
+            "Restored database has schema version {version}, expected 1."
+        )));
+    }
+    let mut guard = state.db.lock().map_err(|_| {
+        db_error("Database lock is unavailable. Restart the app and try again.")
+    })?;
+    *guard = conn;
+    Ok(())
 }
 
 #[tauri::command]
 fn backup_restore_archive(
-    #[allow(unused_variables)] req: BackupArchiveRequest,
-) -> IpcResult<serde_json::Value> {
-    Err(not_implemented("backup_restore_archive", "M6"))
+    state: tauri::State<AppState>,
+    req: BackupArchiveRequest,
+) -> IpcResult<BackupRestoreResult> {
+    require_owner(&state, "Backup & Restore")?;
+    let source = PathBuf::from(req.source_uri.trim());
+    // 1. Verify manifest + integrity BEFORE touching the live database.
+    //    A wrong password, a corrupt file, or a tampered manifest fails
+    //    here and the live database is never even opened for writing.
+    let manifest: BackupManifest =
+        backup::inspect_backup(&source, req.custom_password.as_deref()).map_err(core_error)?;
+    // 2. Checkpoint the WAL and park the live connection in memory, so
+    //    the file on disk is free to be replaced.
+    {
+        let mut guard = state.db.lock().map_err(|_| {
+            db_error("Database lock is unavailable. Restart the app and try again.")
+        })?;
+        let _ = guard.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(2)
+        });
+        let parked = Connection::open_in_memory().map_err(|e| db_error(e))?;
+        *guard = parked;
+    }
+    // 3. Swap the file (rollback copy first, inside the core).
+    let db_path = state.db_path.clone();
+    let outcome = backup::restore_backup_file(&db_path, &source, req.custom_password.as_deref());
+    // 4. Reopen whatever is on disk now — the restored file on success,
+    //    the rolled-back original on failure — so the app stays usable
+    //    either way. The session is cleared: the restored database has
+    //    its own users, and the previous session no longer applies.
+    let reopened = reopen_db(&state);
+    clear_session(&state);
+    let info: BackupRestoreInfo = match outcome {
+        Ok(info) => info,
+        Err(err) => {
+            let _ = reopened;
+            return Err(core_error(err));
+        }
+    };
+    reopened?;
+    // 5. Record the import against the restored database's Owner, so
+    //    the foreign key to users(id) holds.
+    let file_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("backup.khpp.bak")
+        .to_string();
+    {
+        let conn = lock_db(&state)?;
+        let owner_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM users WHERE role = 'OWNER' ORDER BY created_at ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| db_error(e))?;
+        if let Some(owner_id) = owner_id {
+            record_backup_history(
+                &conn,
+                "IMPORT",
+                &file_name,
+                &manifest.sha256,
+                manifest.is_password_protected,
+                &owner_id,
+            )?;
+        }
+    }
+    ok(BackupRestoreResult {
+        restored_at: info.restored_at,
+        store_name: info.store_name,
+        record_counts: info.record_counts,
+        rollback_file: info.rollback_file,
+    })
+}
+
+#[tauri::command]
+fn backup_get_status(state: tauri::State<AppState>) -> IpcResult<BackupStatus> {
+    require_owner(&state, "Backup & Restore")?;
+    let conn = lock_db(&state)?;
+    let last_backup_at: Option<String> = conn
+        .query_row(
+            "SELECT last_backup_at FROM store_settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| db_error(e))?
+        .flatten();
+    let days_since_backup: Option<i64> = match &last_backup_at {
+        Some(at) => conn
+            .query_row(
+                "SELECT CAST(julianday('now') - julianday(?1) AS INTEGER)",
+                rusqlite::params![at],
+                |row| row.get(0),
+            )
+            .map_err(|e| db_error(e))?,
+        None => None,
+    };
+    let needs_reminder = match days_since_backup {
+        None => true,
+        Some(days) => days >= backup::BACKUP_REMINDER_DAYS,
+    };
+    let mut stmt = conn.prepare(
+        "SELECT bh.id, bh.action_type, bh.file_name, bh.sha256_checksum, bh.is_password_protected, bh.created_at, u.full_name
+         FROM backup_history bh LEFT JOIN users u ON u.id = bh.performed_by
+         ORDER BY bh.created_at DESC LIMIT 20",
+    ).map_err(|e| db_error(e))?;
+    let history = stmt
+        .query_map([], |row| {
+            Ok(BackupHistoryRow {
+                id: row.get(0)?,
+                action_type: row.get(1)?,
+                file_name: row.get(2)?,
+                sha256_checksum: row.get(3)?,
+                is_password_protected: row.get::<_, i64>(4)? == 1,
+                created_at: row.get(5)?,
+                performed_by_name: row.get(6)?,
+            })
+        })
+        .map_err(|e| db_error(e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| db_error(e))?;
+    ok(BackupStatus {
+        last_backup_at,
+        days_since_backup,
+        needs_reminder,
+        history,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Staff (M6, real): Cashier accounts, Owner-only (FR-LIC-03). Free has no
+// cashiers; Pro allows up to MAX_CASHIERS_PRO (10).
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn staff_list_cashiers(state: tauri::State<AppState>) -> IpcResult<Vec<StaffUser>> {
+    require_owner(&state, "Manajemen staf")?;
+    let conn = lock_db(&state)?;
+    let users = staff::list_cashiers(&conn).map_err(core_error)?;
+    ok(users)
+}
+
+#[tauri::command]
+fn staff_list_staff(state: tauri::State<AppState>) -> IpcResult<Vec<StaffUser>> {
+    require_owner(&state, "Manajemen staf")?;
+    let conn = lock_db(&state)?;
+    let users = staff::list_staff(&conn).map_err(core_error)?;
+    ok(users)
+}
+
+#[tauri::command]
+fn staff_create_cashier(
+    state: tauri::State<AppState>,
+    req: StaffCreateRequest,
+) -> IpcResult<StaffUser> {
+    require_owner(&state, "Manajemen staf")?;
+    let is_pro = current_tier(&state) == "PRO";
+    if !is_pro {
+        return Err(IpcError {
+            code: IpcErrorCode::ProLicenseRequired,
+            message: "Menambah kasir membutuhkan lisensi Pro. Aktifkan lisensi Pro terlebih dahulu.".to_string(),
+        });
+    }
+    let mut conn = lock_db(&state)?;
+    if !staff::can_add_cashier(&conn, true).map_err(core_error)? {
+        return Err(db_error(format!(
+            "Jumlah kasir sudah mencapai batas Pro ({} akun). Nonaktifkan akun kasir yang tidak dipakai sebelum menambah yang baru.",
+            license::MAX_CASHIERS_PRO
+        )));
+    }
+    let user = staff::create_cashier(&mut conn, &req.full_name, &req.pin).map_err(core_error)?;
+    ok(user)
+}
+
+#[tauri::command]
+fn staff_set_cashier_active(
+    state: tauri::State<AppState>,
+    req: StaffSetActiveRequest,
+) -> IpcResult<StaffUser> {
+    require_owner(&state, "Manajemen staf")?;
+    let conn = lock_db(&state)?;
+    let user = staff::set_cashier_active(&conn, &req.user_id, req.is_active).map_err(core_error)?;
+    ok(user)
+}
+
+#[tauri::command]
+fn staff_change_cashier_pin(
+    state: tauri::State<AppState>,
+    req: StaffChangePinRequest,
+) -> IpcResult<StaffUser> {
+    require_owner(&state, "Manajemen staf")?;
+    let conn = lock_db(&state)?;
+    let user = staff::change_cashier_pin(&conn, &req.user_id, &req.new_pin).map_err(core_error)?;
+    ok(user)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -724,9 +1431,17 @@ pub fn run() {
             let mut conn = migrate::open_database(&db_path)?;
             let version = migrate::run_migrations(&mut conn)?;
             assert_eq!(version, 1, "KasirHPP schema version must be 1 in M1");
+            let license_path = db_path
+                .parent()
+                .map(|parent| parent.join("license.json"))
+                .unwrap_or_else(|| PathBuf::from("license.json"));
+            let stored_license = load_stored_license(&license_path);
             app.manage(AppState {
                 db: Mutex::new(conn),
                 session: Mutex::new(None),
+                db_path,
+                license: Mutex::new(stored_license),
+                pin_lockouts: Mutex::new(HashMap::new()),
             });
             Ok(())
         })
@@ -734,6 +1449,7 @@ pub fn run() {
             onboarding_get_status,
             onboarding_complete_setup,
             auth_login_pin,
+            auth_logout,
             license_get_status,
             license_activate_key,
             hpp_list_materials,
@@ -751,13 +1467,24 @@ pub fn run() {
             expense_list_accounts,
             expense_templates_list,
             pos_commit_sale,
+            pos_void_sale,
+            pos_list_sales,
+            pos_get_sale,
             printer_print_receipt,
+            printer_receipt_text,
             report_get_profit_loss,
             report_get_cash_flow,
             report_get_balance_sheet,
+            report_export_csv,
             backup_export_archive,
             backup_inspect_archive,
             backup_restore_archive,
+            backup_get_status,
+            staff_list_cashiers,
+            staff_list_staff,
+            staff_create_cashier,
+            staff_set_cashier_active,
+            staff_change_cashier_pin,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KasirHPP");
