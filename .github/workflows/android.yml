@@ -76,7 +76,10 @@ jobs:
           fi
 
       - name: Build debug APK
-        run: npx tauri android build
+        # `tauri android build` without --debug builds a RELEASE APK
+        # (universalRelease), so the upload step's apk/debug/*.apk path
+        # matched nothing in run #28. --debug builds the debug variant.
+        run: npx tauri android build --debug
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
