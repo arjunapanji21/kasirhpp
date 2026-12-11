@@ -165,3 +165,72 @@ export interface OperationalExpenseInput {
   expenseDate: string; // ISO date
   notes?: string;
 }
+
+export interface PurchaseItemDetail {
+  id: string;
+  materialId: string;
+  materialName: string;
+  materialSku: string;
+  purchaseUnitLabel: string;
+  baseUnitLabel: string;
+  purchasedQty: number;
+  convertedBaseQty: number;
+  lineTotalCost: number; // i64 Rupiah
+  computedUnitCost: number; // i64 Rupiah per base unit, weighted average
+}
+
+export interface PurchaseReceiptSummary {
+  id: string;
+  receiptNumber: string;
+  supplierName: string;
+  purchaseDate: string; // ISO date
+  paymentAccountCode: "1101" | "1102";
+  paymentAccountName: string;
+  totalAmount: number; // i64 Rupiah
+  notes?: string | null;
+  itemCount: number;
+  createdAt: string;
+}
+
+export interface PurchaseReceiptDetail extends PurchaseReceiptSummary {
+  items: PurchaseItemDetail[];
+}
+
+export interface PriceHistoryEntry {
+  purchaseDate: string; // ISO date
+  receiptNumber: string;
+  supplierName: string;
+  purchasedQty: number;
+  convertedBaseQty: number;
+  lineTotalCost: number; // i64 Rupiah
+  computedUnitCost: number; // i64 Rupiah per base unit
+}
+
+export interface ExpenseTemplate {
+  id: string;
+  title: string;
+  expenseAccountCode: string;
+  expenseAccountName: string;
+  defaultAmount: number; // i64 Rupiah
+  defaultPaymentAccountCode: "1101" | "1102";
+  sortOrder: number;
+}
+
+export interface ExpenseAccount {
+  code: string;
+  name: string;
+}
+
+export interface OperationalExpense {
+  id: string;
+  expenseNumber: string;
+  expenseDate: string; // ISO date
+  title: string;
+  expenseAccountCode: string;
+  expenseAccountName: string;
+  paymentAccountCode: "1101" | "1102";
+  paymentAccountName: string;
+  amount: number; // i64 Rupiah
+  notes?: string | null;
+  createdAt: string;
+}
