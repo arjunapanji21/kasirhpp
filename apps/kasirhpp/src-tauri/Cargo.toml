@@ -5,6 +5,12 @@ edition = "2021"
 description = "KasirHPP Tauri v2 Mobile app shell: IPC boundary, RBAC and tier gating, SQLite lifecycle"
 license = "MIT OR Apache-2.0"
 
+[lib]
+name = "kasirhpp_lib"
+# Android builds run `cargo build --lib`, so the crate must expose a
+# library target: staticlib/cdylib for mobile, rlib for desktop.
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
