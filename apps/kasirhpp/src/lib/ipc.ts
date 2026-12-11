@@ -3,17 +3,80 @@
 // through these wrappers and returns the shared IpcResponse envelope.
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ExpenseAccount,
+  ExpenseTemplate,
   IpcResponse,
   LicenseStatus,
   OnboardingPayload,
   OnboardingStatus,
+  OperationalExpense,
+  OperationalExpenseInput,
+  PriceHistoryEntry,
   ProductCategory,
   ProductRecipeInput,
   ProductWithHpp,
+  PurchaseReceiptDetail,
+  PurchaseReceiptInput,
+  PurchaseReceiptSummary,
   RawMaterial,
   RawMaterialInput,
   SessionContext,
 } from "../../../../packages/shared/src/index";
+
+export async function purchaseCreate(
+  input: PurchaseReceiptInput,
+): Promise<PurchaseReceiptDetail> {
+  const res = await invoke<IpcResponse<PurchaseReceiptDetail>>("purchase_create", {
+    req: input,
+  });
+  return res.data;
+}
+
+export async function purchaseList(): Promise<PurchaseReceiptSummary[]> {
+  const res = await invoke<IpcResponse<PurchaseReceiptSummary[]>>("purchase_list");
+  return res.data;
+}
+
+export async function purchaseGet(purchaseId: string): Promise<PurchaseReceiptDetail> {
+  const res = await invoke<IpcResponse<PurchaseReceiptDetail>>("purchase_get", {
+    purchaseId,
+  });
+  return res.data;
+}
+
+export async function purchaseMaterialPriceHistory(
+  materialId: string,
+): Promise<PriceHistoryEntry[]> {
+  const res = await invoke<IpcResponse<PriceHistoryEntry[]>>(
+    "purchase_material_price_history",
+    { materialId },
+  );
+  return res.data;
+}
+
+export async function expenseCreate(
+  input: OperationalExpenseInput,
+): Promise<OperationalExpense> {
+  const res = await invoke<IpcResponse<OperationalExpense>>("expense_create", {
+    req: input,
+  });
+  return res.data;
+}
+
+export async function expenseList(): Promise<OperationalExpense[]> {
+  const res = await invoke<IpcResponse<OperationalExpense[]>>("expense_list");
+  return res.data;
+}
+
+export async function expenseListAccounts(): Promise<ExpenseAccount[]> {
+  const res = await invoke<IpcResponse<ExpenseAccount[]>>("expense_list_accounts");
+  return res.data;
+}
+
+export async function expenseTemplatesList(): Promise<ExpenseTemplate[]> {
+  const res = await invoke<IpcResponse<ExpenseTemplate[]>>("expense_templates_list");
+  return res.data;
+}
 
 export async function hppListMaterials(): Promise<RawMaterial[]> {
   const res = await invoke<IpcResponse<RawMaterial[]>>("hpp_list_materials");
