@@ -128,7 +128,9 @@ export default function App() {
         {activeTab === "products" && <ProductsPage />}
         {activeTab === "purchases" && <PurchasesPage />}
         {activeTab === "reports" && <ReportsPage />}
-        {activeTab === "settings" && <SettingsPage />}
+        {activeTab === "settings" && (
+          <SettingsPage session={session} onSessionChange={setSession} />
+        )}
       </main>
 
       <BottomNav activeTab={activeTab} onTabChange={setActiveTab} />
