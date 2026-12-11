@@ -87,5 +87,8 @@ jobs:
           name: kasirhpp-debug-apk
           # upload-artifact paths resolve from the repo root, NOT from
           # defaults.run.working-directory — keep the apps/ prefix.
-          path: apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/debug/*.apk
+          # Tauri's Android template builds the "universal" variant, so
+          # the debug APK lands in apk/universal/debug/ (verified in run
+          # #29's log: app-universal-debug.apk), NOT apk/debug/.
+          path: apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk
           if-no-files-found: error
