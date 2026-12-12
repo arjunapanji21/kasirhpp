@@ -20,9 +20,12 @@ import type {
   OperationalExpense,
   OperationalExpenseInput,
   PosCheckoutInput,
+  PosProduct,
   PriceHistoryEntry,
   PrintResult,
   ProductCategory,
+  ProductPhotoData,
+  ProductPhotoUploadRequest,
   ProductRecipeInput,
   ProductWithHpp,
   ProfitLossReport,
@@ -34,6 +37,8 @@ import type {
   ReceiptTextResult,
   ReportExportRequest,
   ReportExportResult,
+  ReportPdfRequest,
+  ReportPdfResult,
   SaleDetail,
   SaleSummary,
   SessionContext,
@@ -41,6 +46,7 @@ import type {
   StaffCreateRequest,
   StaffSetActiveRequest,
   StaffUser,
+  StoreProfile,
   VoidSaleRequest,
 } from "../../../../packages/shared/src/index";
 
@@ -48,6 +54,20 @@ export async function posCommitSale(input: PosCheckoutInput): Promise<SaleDetail
   const res = await invoke<IpcResponse<SaleDetail>>("pos_commit_sale", {
     req: input,
   });
+  return res.data;
+}
+
+// Cashier-safe POS catalog (M10): the Owner-only `hpp_list_products`
+// cannot load the catalog for a logged-in cashier, so POS uses this
+// instead when the role is Cashier. The payload has no HPP/cost/margin
+// field by construction (see PosProduct).
+export async function posListProducts(): Promise<PosProduct[]> {
+  const res = await invoke<IpcResponse<PosProduct[]>>("pos_list_products");
+  return res.data;
+}
+
+export async function posListCategories(): Promise<ProductCategory[]> {
+  const res = await invoke<IpcResponse<ProductCategory[]>>("pos_list_categories");
   return res.data;
 }
 
@@ -171,6 +191,31 @@ export async function hppUpsertProductRecipe(
 ): Promise<ProductWithHpp> {
   const res = await invoke<IpcResponse<ProductWithHpp>>("hpp_upsert_product_recipe", {
     req: input,
+  });
+  return res.data;
+}
+
+// -- Product photos (M9) ---------------------------------------------------
+
+export async function productSetPhoto(
+  input: ProductPhotoUploadRequest,
+): Promise<ProductWithHpp> {
+  const res = await invoke<IpcResponse<ProductWithHpp>>("product_set_photo", {
+    req: input,
+  });
+  return res.data;
+}
+
+export async function productRemovePhoto(productId: string): Promise<ProductWithHpp> {
+  const res = await invoke<IpcResponse<ProductWithHpp>>("product_remove_photo", {
+    productId,
+  });
+  return res.data;
+}
+
+export async function productPhotoData(productId: string): Promise<ProductPhotoData> {
+  const res = await invoke<IpcResponse<ProductPhotoData>>("product_photo_data", {
+    productId,
   });
   return res.data;
 }
@@ -313,5 +358,19 @@ export async function reportExportCsv(
   const res = await invoke<IpcResponse<ReportExportResult>>("report_export_csv", {
     req: input,
   });
+  return res.data;
+}
+
+export async function reportExportPdf(
+  input: ReportPdfRequest,
+): Promise<ReportPdfResult> {
+  const res = await invoke<IpcResponse<ReportPdfResult>>("report_export_pdf", {
+    req: input,
+  });
+  return res.data;
+}
+
+export async function storeGetProfile(): Promise<StoreProfile> {
+  const res = await invoke<IpcResponse<StoreProfile>>("store_get_profile");
   return res.data;
 }
