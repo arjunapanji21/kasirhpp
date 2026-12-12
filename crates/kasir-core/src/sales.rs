@@ -125,6 +125,14 @@ pub struct SaleDetail {
     pub discount_amount: i64,
     pub grand_total_amount: i64,
     pub total_hpp_amount: i64,
+    /// Realised gross profit: net revenue (grand total = subtotal minus
+    /// discount) minus the total HPP snapshot. Same definition as the
+    /// Laba Rugi report (reports.rs). A voided sale was fully reversed
+    /// by its mirror journal, so its realised profit is 0, not the
+    /// pre-void figure. Added in M8: the frontend used to read a
+    /// `grossProfitAmount` this struct never sent, which rendered as
+    /// "Rp NaN" on the sale detail screen.
+    pub gross_profit_amount: i64,
     pub payment_method: String,
     pub payment_account_code: String,
     pub payment_account_name: String,
@@ -727,6 +735,16 @@ fn read_sale_detail(conn: &Connection, sale_id: &str) -> Result<SaleDetail, Core
     for row in rows {
         items.push(row?);
     }
+    // Gross profit uses the same definition as the Laba Rugi report:
+    // net revenue (grand total = subtotal - discount) minus total HPP.
+    // A voided sale's mirror journal reversed everything, so its
+    // realised profit is 0, not the pre-void figure.
+    let gross_profit_amount = if row.15 == "VOIDED" {
+        0
+    } else {
+        // saturating_sub, like reports.rs — same definition, same guard.
+        row.8.saturating_sub(row.9)
+    };
     Ok(SaleDetail {
         id: row.0,
         client_request_id: row.1,
@@ -738,6 +756,7 @@ fn read_sale_detail(conn: &Connection, sale_id: &str) -> Result<SaleDetail, Core
         discount_amount: row.7,
         grand_total_amount: row.8,
         total_hpp_amount: row.9,
+        gross_profit_amount,
         payment_method: row.10,
         payment_account_code: row.11,
         payment_account_name: row.12,
@@ -1266,5 +1285,129 @@ mod tests {
         let first_seq: i64 = first.receipt_number.rsplit('-').next().unwrap().parse().unwrap();
         let second_seq: i64 = second.receipt_number.rsplit('-').next().unwrap().parse().unwrap();
         assert_eq!(second_seq, first_seq + 1);
+    }
+
+    #[test]
+    fn sale_detail_json_has_the_keys_the_frontend_reads() {
+        // Regression test (M8): the sale detail screen showed "Rp NaN"
+        // in three places because the TypeScript types named fields the
+        // Rust JSON never sent (unitPrice / lineTotal / grossProfitAmount
+        // did not exist). Serialise exactly what the IPC boundary sends
+        // and assert every key the frontend reads exists — and the stale
+        // names are gone, so this class of bug fails here first.
+        let mut conn = test_db();
+        let (_, _, _, product_id) = seed_roti_bakar(&mut conn);
+        let sale = commit_sale(&mut conn, &checkout_input(&product_id, 2), "user-1")
+            .expect("commit sale");
+        let json = serde_json::to_value(&sale).expect("serialise sale detail");
+        let item = json["items"][0].as_object().expect("first sale item");
+        for key in [
+            "unitSellingPrice",
+            "unitMaterialHpp",
+            "unitProductionCost",
+            "unitTotalHpp",
+            "lineRevenueTotal",
+            "lineHppTotal",
+        ] {
+            assert!(item.contains_key(key), "sale item JSON must contain {key}");
+        }
+        for key in ["unitPrice", "unitHppSnapshot", "lineTotal"] {
+            assert!(
+                !item.contains_key(key),
+                "sale item JSON must not contain stale key {key}"
+            );
+        }
+        let sale_obj = json.as_object().expect("sale object");
+        for key in [
+            "subtotalAmount",
+            "discountAmount",
+            "grandTotalAmount",
+            "totalHppAmount",
+            "grossProfitAmount",
+            "amountTendered",
+            "changeAmount",
+        ] {
+            assert!(sale_obj.contains_key(key), "sale JSON must contain {key}");
+        }
+        // The Roti Bakar example: 2 x Rp 15.000, HPP Rp 10.800 each.
+        assert_eq!(sale.gross_profit_amount, 2 * (15_000 - 10_800));
+    }
+
+    #[test]
+    fn arjuna_transaction_twenty_kopi_susu_with_discount() {
+        // Regression test (M8, TRX-20261211-001 on Arjuna's phone):
+        // 20 x Kopi Susu Kekinian @ Rp 10.000, diskon Rp 20.000. The
+        // detail screen showed "Rp NaN" for the unit price, the line
+        // total, and the gross profit; every figure here must be a real
+        // number, not NaN.
+        let mut conn = test_db();
+        let kopi = upsert_material(
+            &mut conn,
+            &material_input("KP-001", "Kopi", "Kg", "gram", 1000.0, 100),
+        )
+        .expect("seed kopi");
+        let susu = upsert_material(
+            &mut conn,
+            &material_input("SS-001", "Susu Full Cream", "L", "ml", 1000.0, 20),
+        )
+        .expect("seed susu");
+        let product = upsert_product_recipe(
+            &mut conn,
+            &ProductRecipeInput {
+                product_id: None,
+                sku: "KSK-001".to_string(),
+                name: "Kopi Susu Kekinian".to_string(),
+                category_id: "cat-bev-02".to_string(),
+                selling_price: 10_000,
+                unit_production_cost: 500,
+                ingredients: vec![
+                    RecipeIngredientInput {
+                        material_id: kopi.id.clone(),
+                        usage_qty: 10.0,
+                    },
+                    RecipeIngredientInput {
+                        material_id: susu.id.clone(),
+                        usage_qty: 100.0,
+                    },
+                ],
+            },
+        )
+        .expect("seed product");
+        // Unit HPP: 10 g x Rp 100 + 100 ml x Rp 20 + Rp 500 = Rp 3.500.
+        assert_eq!(product.total_hpp, 3_500);
+        let sale = commit_sale(
+            &mut conn,
+            &SaleCheckoutInput {
+                client_request_id: uuid::Uuid::new_v4().to_string(),
+                items: vec![SaleItemInput {
+                    product_id: product.id.clone(),
+                    qty: 20,
+                    unit_price: 10_000,
+                }],
+                discount_amount: 20_000,
+                payment_method: "CASH".to_string(),
+                amount_tendered: 180_000,
+                auto_print_receipt: false,
+            },
+            "user-1",
+        )
+        .expect("commit sale");
+        assert_eq!(sale.subtotal_amount, 200_000);
+        assert_eq!(sale.discount_amount, 20_000);
+        assert_eq!(sale.grand_total_amount, 180_000);
+        assert_eq!(sale.total_hpp_amount, 70_000);
+        assert_eq!(sale.gross_profit_amount, 110_000);
+        let item = &sale.items[0];
+        assert_eq!(item.qty, 20);
+        assert_eq!(item.unit_selling_price, 10_000);
+        assert_eq!(item.unit_total_hpp, 3_500);
+        assert_eq!(item.line_revenue_total, 200_000);
+        assert_eq!(item.line_hpp_total, 70_000);
+        // And the JSON the frontend actually receives carries the same
+        // figures under the keys it reads.
+        let json = serde_json::to_value(&sale).expect("serialise sale detail");
+        assert_eq!(json["items"][0]["unitSellingPrice"].as_i64(), Some(10_000));
+        assert_eq!(json["items"][0]["lineRevenueTotal"].as_i64(), Some(200_000));
+        assert_eq!(json["grossProfitAmount"].as_i64(), Some(110_000));
     }
 }

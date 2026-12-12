@@ -131,6 +131,40 @@ export interface ProductWithHpp {
   lowMargin: boolean;
   isActive: boolean;
   recipe: RecipeLine[];
+  /** File name of the product photo in the app data dir's photos/ folder (M9); null when the product has no photo. */
+  photoPath: string | null;
+}
+
+/**
+ * Cashier-safe POS catalog row (M10). Returned by `pos_list_products`
+ * for Owner and Cashier alike. It has NO cost field at all — no HPP,
+ * no production cost, no recipe, no margin — so a cashier can load the
+ * POS catalog without ever seeing cost data. Availability is `isActive`
+ * (there is no per-product stock column; stock lives in materials).
+ */
+export interface PosProduct {
+  id: string;
+  categoryId: string;
+  categoryName: string;
+  name: string;
+  sellingPrice: number; // i64 Rupiah
+  isActive: boolean;
+  /** File name of the product photo in the app data dir's photos/ folder (M9); null when the product has no photo. */
+  photoPath: string | null;
+}
+
+/** Upload a product photo (M9): base64 of the frontend-downscaled JPEG/PNG, no data-URL prefix. */
+export interface ProductPhotoUploadRequest {
+  productId: string;
+  mimeType: string;
+  base64: string;
+}
+
+/** A product photo ready to display (M9). */
+export interface ProductPhotoData {
+  mimeType: string;
+  /** data:image/jpeg;base64,... — usable directly as an <img> src. */
+  dataUrl: string;
 }
 
 export interface PosCheckoutInput {
@@ -155,14 +189,21 @@ export interface SaleItemDetail {
   productId: string;
   productName: string;
   qty: number;
-  unitPrice: number; // i64 Rupiah
-  unitHppSnapshot: number; // i64 Rupiah, frozen at sale time
-  lineTotal: number; // i64 Rupiah
+  // Field names must match the Rust SaleItemDetail JSON exactly
+  // (crates/kasir-core/src/sales.rs, serde camelCase). M8: the old
+  // names unitPrice / unitHppSnapshot / lineTotal never existed in
+  // the JSON, so the detail screen read undefined and showed "Rp NaN".
+  unitSellingPrice: number; // i64 Rupiah
+  unitMaterialHpp: number; // i64 Rupiah, frozen at sale time
+  unitProductionCost: number; // i64 Rupiah, frozen at sale time
+  unitTotalHpp: number; // i64 Rupiah, frozen at sale time
+  lineRevenueTotal: number; // i64 Rupiah
   lineHppTotal: number; // i64 Rupiah
 }
 
 export interface SaleDetail {
   id: string;
+  clientRequestId: string;
   receiptNumber: string;
   saleDate: string; // ISO date
   cashierId: string;
@@ -172,12 +213,15 @@ export interface SaleDetail {
   discountAmount: number; // i64 Rupiah
   grandTotalAmount: number; // i64 Rupiah
   totalHppAmount: number; // i64 Rupiah
-  grossProfitAmount: number; // i64 Rupiah
+  grossProfitAmount: number; // i64 Rupiah, grand total minus total HPP (0 when voided)
   paymentMethod: PaymentMethod;
+  paymentAccountCode: string;
+  paymentAccountName: string;
   amountTendered: number; // i64 Rupiah
   changeAmount: number; // i64 Rupiah
   voidReason: string | null;
   voidedAt: string | null;
+  createdAt: string;
   items: SaleItemDetail[];
 }
 
@@ -394,6 +438,31 @@ export interface ReportExportResult {
   csv: string;
 }
 
+// M7: real PDF file export (FR-FIN-04). The PDF is written by Rust to
+// the folder the Owner types in; the frontend shows the saved path.
+export interface ReportPdfRequest {
+  reportKind: ReportKind;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  asOfDate: string; // YYYY-MM-DD
+  destinationDir: string;
+}
+
+export interface ReportPdfResult {
+  fileName: string;
+  filePath: string;
+}
+
+// M7: store profile for the Settings "Toko" menu (read-only in this
+// build — editing the store profile has no command yet).
+export interface StoreProfile {
+  storeName: string;
+  storeAddress: string;
+  storePhone: string;
+  receiptFooter: string;
+  paperWidthMm: number;
+}
+
 // ---------------------------------------------------------------------------
 // M6: Backup & restore, licensing, staff (FR-BAK-01..03, FR-LIC-01..03).
 // Mirror of the Rust structs in apps/kasirhpp/src-tauri/src/lib.rs.
@@ -411,6 +480,8 @@ export interface BackupExportResult {
   exportedAt: string;
   recordCounts: Record<string, number>;
   isPortable: boolean;
+  /** Product photos copied into the archive (M9). */
+  photoCount: number;
 }
 
 export interface BackupArchiveRequest {
@@ -425,6 +496,8 @@ export interface BackupManifestInfo {
   storeName: string;
   isPortable: boolean;
   recordCounts: Record<string, number>;
+  /** Product photos stored in the archive (M9). 0 for old backups. */
+  photoCount: number;
 }
 
 export interface BackupRestoreResult {
@@ -432,6 +505,8 @@ export interface BackupRestoreResult {
   storeName: string;
   recordCounts: Record<string, number>;
   rollbackFile: string | null;
+  /** Product photos extracted back into the app data dir (M9). */
+  photoCount: number;
 }
 
 export interface BackupHistoryRow {

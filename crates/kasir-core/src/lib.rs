@@ -10,6 +10,8 @@ pub mod hpp;
 pub mod ledger;
 pub mod license;
 pub mod migrate;
+pub mod pdf;
+pub mod photo;
 pub mod purchases;
 pub mod receipt;
 pub mod reports;
@@ -27,15 +29,22 @@ pub use license::{
     verify_license_test, LicensePayload, MAX_CASHIERS_PRO, TEST_PUBLIC_KEY,
 };
 pub use catalog::{
-    get_product_with_hpp, list_categories, list_materials, list_products_with_hpp,
-    low_margin_threshold, recalculate_product_hpp, recalculate_products_for_materials,
-    upsert_material, upsert_product_recipe, ProductCategory, ProductRecipeInput,
-    ProductWithHpp, RawMaterial, RawMaterialInput, RecipeIngredientInput, RecipeLine,
+    get_product_with_hpp, list_categories, list_materials, list_products_for_pos,
+    list_products_with_hpp, low_margin_threshold, recalculate_product_hpp,
+    recalculate_products_for_materials, upsert_material, upsert_product_recipe, PosProduct,
+    ProductCategory, ProductRecipeInput, ProductWithHpp, RawMaterial, RawMaterialInput,
+    RecipeIngredientInput, RecipeLine,
 };
 pub use error::CoreError;
 pub use hpp::{gross_profit, is_low_margin, margin_pct, true_unit_hpp, weighted_average_unit_cost};
 pub use ledger::{insert_journal, post_journal, validate_balanced, JournalLine, JournalSource};
 pub use migrate::{open_database, run_migrations, user_version};
+pub use pdf::{build_pdf, export_report_pdf, format_rupiah, report_pdf_bytes, PdfExportResult, PdfLine};
+pub use photo::{
+    decode_base64_standard, detect_photo_mime, encode_base64_standard, photos_dir_for,
+    product_photo_data, product_photo_paths, remove_product_photo, set_product_photo,
+    MAX_PHOTO_BYTES, PHOTOS_DIR_NAME,
+};
 pub use purchases::{
     create_expense, create_purchase_receipt, get_purchase, list_expense_accounts,
     list_expense_templates, list_expenses, list_material_price_history, list_purchases,

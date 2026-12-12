@@ -240,7 +240,7 @@ To eliminate layout shift during SQLite report aggregation or catalog filtering,
 ## 5. Security, Encryption & Deployment Architecture
 
 ### 5.1 Security & Encryption at Rest
-- **PIN Authentication (`Argon2id`):** User PINs (4–6 digits) are hashed in Rust using `Argon2id` (`m=19456, t=2, p=1`) with a 16-byte cryptographically random salt (`OsRng`). After 5 consecutive failed PIN attempts, a 30-second exponential cooldown locks the keypad.
+- **PIN Authentication (`Argon2id`):** User PINs (6 digits) are hashed in Rust using `Argon2id` (`m=19456, t=2, p=1`) with a 16-byte cryptographically random salt (`OsRng`). After 5 consecutive failed PIN attempts, a 30-second exponential cooldown locks the keypad.
 - **Offline Pro License Verification (`Ed25519`):**
   - Vendor generates signed license tokens formatted as `KHPP-PRO-<BASE64URL_PAYLOAD>.<BASE64URL_SIGNATURE>` using a private `Ed25519` signing key kept strictly offline by the vendor.
   - Payload JSON includes `{ "license_id": "LIC-2026-XXXX", "holder": "Toko Sari", "tier": "PRO", "issued_at": "2026-12-10", "portable": true }`.

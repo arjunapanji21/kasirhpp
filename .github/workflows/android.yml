@@ -1,9 +1,12 @@
 # KasirHPP — Android APK build (Tauri v2 Mobile)
 # Runs on every push to main and on manual dispatch.
 # Builds the debug APK and uploads it as an artifact.
-# Release signing (.apk signed) is a later step: it needs a release
-# keystore stored as GitHub Actions secrets (ANDROID_KEYSTORE_BASE64,
+# Release signing: the release APK is signed with the release keystore
+# stored as GitHub Actions secrets (ANDROID_KEYSTORE_BASE64,
 # ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD).
+# The keystore was generated 2026-12-12 (alias kasirhpp, RSA 2048,
+# validity 10000 days); its backup lives with the project owner —
+# NEVER commit the keystore file to the repo.
 
 name: Android APK
 
@@ -91,4 +94,36 @@ jobs:
           # the debug APK lands in apk/universal/debug/ (verified in run
           # #29's log: app-universal-debug.apk), NOT apk/debug/.
           path: apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk
+          if-no-files-found: error
+
+      # --- Signed release APK ---
+      # Runs on push to main and manual dispatch only. Pull requests from
+      # forks cannot read repository secrets, so signing is impossible
+      # there and these steps are skipped.
+      - name: Decode release keystore
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/kasirhpp-release.keystore"
+          echo "TAURI_ANDROID_KEYSTORE_PATH=${{ runner.temp }}/kasirhpp-release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        if: github.event_name != 'pull_request'
+        env:
+          TAURI_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TAURI_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          TAURI_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        # `tauri android build --apk` builds the RELEASE APK (universal
+        # variant, same as the debug one). Without --apk it builds an AAB.
+        run: npx tauri android build --apk
+
+      - name: Upload release APK
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kasirhpp-release-apk
+          # Universal variant mirrors the debug path; plain release/ is a
+          # fallback in case Tauri ever changes the variant layout.
+          path: |
+            apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
+            apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error

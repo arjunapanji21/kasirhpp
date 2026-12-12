@@ -1,0 +1,12 @@
+-- KasirHPP — 003_product_photos.sql (M9)
+--
+-- Product photos: one optional photo per product. Only the file name is
+-- stored in the database (products.photo_path); the file itself lives in
+-- <app data dir>/photos/<product_id>.jpg (see crates/kasir-core/src/photo.rs).
+--
+-- Additive only: a nullable column, so old .khpp.bak files (schema
+-- version 1) keep restoring, and user_version stays 1 on purpose.
+-- migrate.rs applies this file only when the column is missing, so it
+-- is safe to run on every launch (ALTER TABLE ADD COLUMN fails on a
+-- second run, which is why it is NOT in the unconditional batch).
+ALTER TABLE products ADD COLUMN photo_path TEXT;

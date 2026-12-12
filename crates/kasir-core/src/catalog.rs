@@ -78,6 +78,32 @@ pub struct ProductWithHpp {
     pub low_margin: bool,
     pub is_active: bool,
     pub recipe: Vec<RecipeLine>,
+    /// Optional photo file name (M9), stored in <app data dir>/photos/.
+    /// `None` when the product has no photo — the UI shows a fallback
+    /// tile instead (category icon / initial, never a fake photo).
+    pub photo_path: Option<String>,
+}
+
+/// Cashier-safe product row for the POS catalog (M10 fix for the latent
+/// M9 bug: `hpp_list_products` is Owner-only, so a logged-in cashier
+/// could not load the POS catalog at all).
+///
+/// Deliberately contains NO cost data: no HPP, no unit production cost,
+/// no recipe, no margin. Only what POS needs to sell: identity, price,
+/// availability, category, photo. There is no per-product stock column
+/// in the schema (products are made to order; stock lives in
+/// raw_materials) — availability here is `is_active`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PosProduct {
+    pub id: String,
+    pub category_id: String,
+    pub category_name: String,
+    pub name: String,
+    pub selling_price: i64,
+    pub is_active: bool,
+    /// Optional photo file name (M9), stored in <app data dir>/photos/.
+    pub photo_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,7 +380,7 @@ pub fn recalculate_products_for_materials(
 }
 
 fn read_product_with_hpp(conn: &Connection, product_id: &str) -> Result<ProductWithHpp, CoreError> {
-    let (id, category_id, category_name, sku, name, selling_price, unit_production_cost, is_active): (
+    let (id, category_id, category_name, sku, name, selling_price, unit_production_cost, is_active, photo_path): (
         String,
         String,
         String,
@@ -363,10 +389,11 @@ fn read_product_with_hpp(conn: &Connection, product_id: &str) -> Result<ProductW
         i64,
         i64,
         i64,
+        Option<String>,
     ) = conn
         .query_row(
             "SELECT p.id, p.category_id, c.name, p.sku, p.name, p.selling_price, \
-             p.unit_production_cost, p.is_active \
+             p.unit_production_cost, p.is_active, p.photo_path \
              FROM products p JOIN product_categories c ON c.id = p.category_id \
              WHERE p.id = ?1",
             params![product_id],
@@ -380,6 +407,7 @@ fn read_product_with_hpp(conn: &Connection, product_id: &str) -> Result<ProductW
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )
@@ -430,11 +458,40 @@ fn read_product_with_hpp(conn: &Connection, product_id: &str) -> Result<ProductW
         low_margin: is_low_margin(margin, threshold),
         is_active: is_active == 1,
         recipe,
+        photo_path,
     })
 }
 
 pub fn get_product_with_hpp(conn: &Connection, product_id: &str) -> Result<ProductWithHpp, CoreError> {
     read_product_with_hpp(conn, product_id)
+}
+
+/// Cashier-safe POS catalog (M10). One query, no recipe join, no HPP
+/// computation — the returned rows physically cannot carry cost data,
+/// because the struct has no field for it. Callable by Owner and
+/// Cashier alike; the IPC boundary puts no `require_owner` on it.
+pub fn list_products_for_pos(conn: &Connection) -> Result<Vec<PosProduct>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.category_id, c.name, p.name, p.selling_price, p.is_active, p.photo_path \
+         FROM products p JOIN product_categories c ON c.id = p.category_id \
+         WHERE p.is_active = 1 ORDER BY p.name COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PosProduct {
+            id: row.get(0)?,
+            category_id: row.get(1)?,
+            category_name: row.get(2)?,
+            name: row.get(3)?,
+            selling_price: row.get(4)?,
+            is_active: row.get::<_, i64>(5)? == 1,
+            photo_path: row.get(6)?,
+        })
+    })?;
+    let mut products = Vec::new();
+    for row in rows {
+        products.push(row?);
+    }
+    Ok(products)
 }
 
 pub fn list_products_with_hpp(conn: &Connection) -> Result<Vec<ProductWithHpp>, CoreError> {
@@ -916,10 +973,128 @@ mod tests {
     }
 
     #[test]
+    fn recipe_line_cost_is_qty_times_per_unit_price() {
+        // M7 lesson (Arjuna's device test): the recipe math was always
+        // qty x PER-UNIT price, but the material form did not say so
+        // clearly — Kopi and Susu were entered at pack-total prices and
+        // the HPP exploded to Rp 2.300.000. The computation below is
+        // unchanged; the M7 fix is UI clarity (the form now labels the
+        // price "Harga per <satuan dasar>" and shows the per-line
+        // breakdown "qty x unit price = line total"). Stored prices are
+        // never rewritten by the app — they must be re-entered as
+        // per-unit prices.
+        let mut conn = test_db();
+        let kopi = upsert_material(
+            &mut conn,
+            &material_input("KP-001", "Kopi", "Kg", "gram", 1000.0, 400),
+        )
+        .expect("seed kopi");
+        let susu = upsert_material(
+            &mut conn,
+            &material_input("SS-001", "Susu Full Cream", "Liter", "ml", 1000.0, 22),
+        )
+        .expect("seed susu");
+        let product = upsert_product_recipe(
+            &mut conn,
+            &ProductRecipeInput {
+                product_id: None,
+                sku: "KS-001".to_string(),
+                name: "Kopi Susu Kekinian".to_string(),
+                category_id: "cat-bev-02".to_string(),
+                selling_price: 15_000,
+                unit_production_cost: 0,
+                ingredients: vec![
+                    RecipeIngredientInput { material_id: kopi.id.clone(), usage_qty: 18.0 },
+                    RecipeIngredientInput { material_id: susu.id.clone(), usage_qty: 150.0 },
+                ],
+            },
+        )
+        .expect("seed product");
+        let read = get_product_with_hpp(&conn, &product.id).expect("read product");
+        // Per-line breakdown: 18 g x Rp 400 = Rp 7.200; 150 ml x Rp 22 =
+        // Rp 3.300; material HPP Rp 10.500.
+        assert_eq!(read.recipe.len(), 2);
+        let kopi_line = read.recipe.iter().find(|l| l.material_id == kopi.id).expect("kopi line");
+        assert_eq!(kopi_line.usage_base_qty, 18.0);
+        assert_eq!(kopi_line.unit_cost, 400);
+        assert_eq!(kopi_line.line_cost, 7200);
+        let susu_line = read.recipe.iter().find(|l| l.material_id == susu.id).expect("susu line");
+        assert_eq!(susu_line.usage_base_qty, 150.0);
+        assert_eq!(susu_line.unit_cost, 22);
+        assert_eq!(susu_line.line_cost, 3300);
+        assert_eq!(read.material_hpp, 10_500);
+        assert_eq!(read.total_hpp, 10_500);
+        assert_eq!(read.gross_profit, 4500);
+        assert_eq!(read.margin_pct, 30);
+        assert!(!read.low_margin);
+    }
+
+    #[test]
     fn categories_come_from_seed() {
         let conn = test_db();
         let categories = list_categories(&conn).expect("list categories");
         assert_eq!(categories.len(), 3);
         assert_eq!(categories[0].name, "Makanan Utama");
+    }
+
+    #[test]
+    fn pos_list_has_no_hpp_cost_or_margin_fields() {
+        // M10: the cashier-safe catalog must not leak cost data, even
+        // for a product with a full recipe and a real HPP. The check
+        // runs on the serialised JSON — the exact bytes the IPC
+        // boundary sends — so a field added to the struct later would
+        // fail this test instead of leaking silently.
+        let mut conn = test_db();
+        let (_, _, _, product_id) = seed_roti_bakar(&mut conn);
+        let full = get_product_with_hpp(&conn, &product_id).expect("read full product");
+        assert_eq!(full.material_hpp, 9800);
+        assert_eq!(full.total_hpp, 10_800);
+        assert!(!full.recipe.is_empty());
+
+        let pos = list_products_for_pos(&conn).expect("pos list");
+        assert_eq!(pos.len(), 1);
+        assert_eq!(pos[0].id, product_id);
+        assert_eq!(pos[0].name, "Roti Bakar Cokelat");
+        assert_eq!(pos[0].selling_price, 15_000);
+        assert_eq!(pos[0].category_name, "Makanan Utama");
+        assert!(pos[0].is_active);
+        assert_eq!(pos[0].photo_path, None);
+
+        let json = serde_json::to_string(&pos).expect("serialise pos list");
+        for forbidden in [
+            "materialHpp",
+            "totalHpp",
+            "unitProductionCost",
+            "grossProfit",
+            "marginPct",
+            "lowMargin",
+            "recipe",
+            "unitCost",
+            "lineCost",
+            "currentUnitCost",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "pos catalog JSON must not contain {forbidden}: {json}"
+            );
+        }
+        // And the fields POS does need are present.
+        assert!(json.contains("\"sellingPrice\":15000"));
+        assert!(json.contains("\"categoryName\":\"Makanan Utama\""));
+    }
+
+    #[test]
+    fn pos_list_shows_only_active_products() {
+        let mut conn = test_db();
+        let (_, _, _, product_id) = seed_roti_bakar(&mut conn);
+        conn.execute(
+            "UPDATE products SET is_active = 0 WHERE id = ?1",
+            params![product_id],
+        )
+        .expect("deactivate product");
+        assert_eq!(list_products_for_pos(&conn).expect("pos list").len(), 0);
+        // The Owner list is filtered the same way — the behaviour is
+        // shared, not a cashier-only quirk.
+        assert_eq!(list_products_with_hpp(&conn).expect("owner list").len(), 0);
     }
 }
