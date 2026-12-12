@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { onboardingCompleteSetup } from "../lib/ipc";
 import { formatRupiah, parseRupiahInput } from "../lib/format";
+import { PIN_ERROR_MESSAGE, PIN_LENGTH, isValidPinFormat } from "../lib/pin";
 import type { OnboardingPayload, SessionContext } from "../../../../packages/shared/src/index";
 
 const STEPS = ["Identitas Toko", "Saldo Awal", "Keamanan", "Konfirmasi"];
@@ -48,8 +49,8 @@ export default function Onboarding({ onDone }: OnboardingProps) {
         setError("Nama pemilik wajib diisi.");
         return;
       }
-      if (!/^[0-9]{6}$/.test(ownerPin)) {
-        setError("PIN harus tepat 6 digit angka.");
+      if (!isValidPinFormat(ownerPin)) {
+        setError(PIN_ERROR_MESSAGE);
         return;
       }
       if (ownerPin !== ownerPinConfirm) {
@@ -92,7 +93,7 @@ export default function Onboarding({ onDone }: OnboardingProps) {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-[480px] flex-col bg-bg-primary px-4 pb-8 pt-8">
       <p className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
-        Langkah {step + 1} dari {STEPS.length} — {STEPS[step]}
+        Langkah <span className="numeric">{step + 1}</span> dari <span className="numeric">{STEPS.length}</span> — {STEPS[step]}
       </p>
       <h1 className="mt-2 text-xl font-bold leading-7">Setup Awal Bisnis</h1>
 
@@ -175,7 +176,7 @@ export default function Onboarding({ onDone }: OnboardingProps) {
                     type="button"
                     onClick={() => setPaperWidthMm(width)}
                     aria-pressed={paperWidthMm === width}
-                    className={`min-h-12 flex-1 rounded-xl border text-sm font-semibold ${
+                    className={`numeric min-h-12 flex-1 rounded-xl border text-sm font-semibold ${
                       paperWidthMm === width
                         ? "border-brand-primary bg-bg-surface text-brand-primary"
                         : "border-border-subtle bg-bg-surface text-text-secondary"
@@ -253,7 +254,7 @@ export default function Onboarding({ onDone }: OnboardingProps) {
                 className={`${inputClass(false)} numeric`}
                 value={ownerPin}
                 onChange={(e) =>
-                  setOwnerPin(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))
+                  setOwnerPin(e.target.value.replace(/[^0-9]/g, "").slice(0, PIN_LENGTH))
                 }
                 inputMode="numeric"
                 autoComplete="new-password"
@@ -268,7 +269,7 @@ export default function Onboarding({ onDone }: OnboardingProps) {
                 className={`${inputClass(false)} numeric`}
                 value={ownerPinConfirm}
                 onChange={(e) =>
-                  setOwnerPinConfirm(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))
+                  setOwnerPinConfirm(e.target.value.replace(/[^0-9]/g, "").slice(0, PIN_LENGTH))
                 }
                 inputMode="numeric"
                 autoComplete="new-password"
@@ -298,7 +299,7 @@ export default function Onboarding({ onDone }: OnboardingProps) {
               </div>
               <div className="flex justify-between gap-4">
                 <dt className="text-text-secondary">Kertas struk</dt>
-                <dd className="font-semibold">{paperWidthMm} mm</dd>
+                <dd className="numeric font-semibold">{paperWidthMm} mm</dd>
               </div>
             </dl>
             <label className="flex items-center gap-3 rounded-xl border border-border-subtle bg-bg-surface p-4 opacity-70">

@@ -12,8 +12,8 @@ import {
   Receipt,
   Trash2,
   Wallet,
-  X,
 } from "lucide-react";
+import Sheet from "../components/Sheet";
 import { formatRupiah, parseRupiahInput } from "../lib/format";
 import {
   expenseCreate,
@@ -96,7 +96,8 @@ function RupiahField({
 }
 
 // ---------------------------------------------------------------------------
-// Purchase form (nota belanja bahan)
+// Purchase form (nota belanja bahan). Rendered inside the shared Sheet by
+// the page (M9, Task C), never as a full-page replacement of the list.
 // ---------------------------------------------------------------------------
 
 interface PurchaseDraftLine {
@@ -110,11 +111,9 @@ interface PurchaseDraftLine {
 
 function PurchaseForm({
   materials,
-  onCancel,
   onSaved,
 }: {
   materials: RawMaterial[];
-  onCancel: () => void;
   onSaved: () => void;
 }) {
   const [supplier, setSupplier] = useState("");
@@ -219,18 +218,7 @@ function PurchaseForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4 px-4 pt-2">
-      <div className="flex items-center justify-between">
-        <h2 className="text-[15px] font-bold leading-6">Catat Nota Belanja</h2>
-        <button
-          type="button"
-          onClick={onCancel}
-          aria-label="Tutup formulir"
-          className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
-        >
-          <X className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-        </button>
-      </div>
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
       <Field label="Nama Supplier">
         <input
           type="text"
@@ -375,19 +363,21 @@ function PurchaseForm({
                     <p className="mt-2 text-xs leading-4 text-text-secondary">
                       {converted > 0 && (
                         <>
-                          = {formatQty(converted)} {material.baseUnitLabel}
+                          = <span className="numeric">{formatQty(converted)} {material.baseUnitLabel}</span>
                           {perUnit > 0 && (
                             <>
-                              {" "}· {formatRupiah(perUnit)} / {material.baseUnitLabel} untuk
+                              {" "}· <span className="numeric">{formatRupiah(perUnit)} / {material.baseUnitLabel}</span> untuk
                               baris ini
                             </>
                           )}
                           <br />
                         </>
                       )}
-                      {line.lastCost !== null
-                        ? `Terakhir beli: ${formatRupiah(line.lastCost)} / ${material.baseUnitLabel} (${line.lastCostDate ?? ""}).`
-                        : "Belum pernah dibeli sebelumnya."}
+                      {line.lastCost !== null ? (
+                        <>Terakhir beli: <span className="numeric">{formatRupiah(line.lastCost)} / {material.baseUnitLabel}</span> ({line.lastCostDate ?? ""}).</>
+                      ) : (
+                        "Belum pernah dibeli sebelumnya."
+                      )}
                     </p>
                   )}
                 </li>
@@ -515,9 +505,9 @@ function PurchaseDetail({
               >
                 <p className="text-[15px] font-semibold leading-6">{item.materialName}</p>
                 <p className="mt-0.5 text-xs leading-4 text-text-secondary">
-                  {item.materialSku} · {formatQty(item.purchasedQty)}{" "}
-                  {item.purchaseUnitLabel} = {formatQty(item.convertedBaseQty)}{" "}
-                  {item.baseUnitLabel}
+                  {item.materialSku} · <span className="numeric">{formatQty(item.purchasedQty)}{" "}
+                  {item.purchaseUnitLabel}</span> = <span className="numeric">{formatQty(item.convertedBaseQty)}{" "}
+                  {item.baseUnitLabel}</span>
                 </p>
                 <p className="mt-2 flex justify-between text-sm leading-5">
                   <span className="font-medium text-text-secondary">Total baris</span>
@@ -554,12 +544,10 @@ function PurchaseDetail({
 function ExpenseForm({
   accounts,
   template,
-  onCancel,
   onSaved,
 }: {
   accounts: ExpenseAccount[];
   template?: ExpenseTemplate;
-  onCancel: () => void;
   onSaved: () => void;
 }) {
   const [title, setTitle] = useState(template?.title ?? "");
@@ -610,18 +598,7 @@ function ExpenseForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4 px-4 pt-2">
-      <div className="flex items-center justify-between">
-        <h2 className="text-[15px] font-bold leading-6">Catat Biaya Operasional</h2>
-        <button
-          type="button"
-          onClick={onCancel}
-          aria-label="Tutup formulir"
-          className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
-        >
-          <X className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-        </button>
-      </div>
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
       <Field label="Judul Biaya">
         <input
           type="text"
@@ -764,43 +741,15 @@ export default function PurchasesPage() {
     }
   }
 
-  if (view.kind === "purchaseForm") {
-    return (
-      <div className="pb-6 pt-6">
-        <PurchaseForm
-          materials={materials ?? []}
-          onCancel={() => setView({ kind: "list" })}
-          onSaved={() => {
-            setView({ kind: "list" });
-            void load();
-          }}
-        />
-      </div>
-    );
-  }
-
+  // M9, Task C: the purchase and expense forms open as bottom sheets
+  // over the list — the list stays mounted behind them. The purchase
+  // detail view stays a page (it is a detail view, not a form).
   if (view.kind === "purchaseDetail") {
     return (
       <div className="pb-6">
         <PurchaseDetail
           purchaseId={view.purchaseId}
           onBack={() => setView({ kind: "list" })}
-        />
-      </div>
-    );
-  }
-
-  if (view.kind === "expenseForm") {
-    return (
-      <div className="pb-6 pt-6">
-        <ExpenseForm
-          accounts={expenseAccounts ?? []}
-          template={view.template}
-          onCancel={() => setView({ kind: "list" })}
-          onSaved={() => {
-            setView({ kind: "list" });
-            void load();
-          }}
         />
       </div>
     );
@@ -921,7 +870,7 @@ export default function PurchasesPage() {
                         </span>
                       </span>
                       <span className="text-sm font-medium leading-5 text-text-secondary">
-                        {p.itemCount} bahan · {p.paymentAccountName}
+                        <span className="numeric">{p.itemCount}</span> bahan · {p.paymentAccountName}
                       </span>
                     </span>
                   </button>
@@ -1020,6 +969,34 @@ export default function PurchasesPage() {
             </ul>
           )}
         </>
+      )}
+
+      {view.kind === "purchaseForm" && (
+        <Sheet title="Catat Nota Belanja" onClose={() => setView({ kind: "list" })}>
+          <PurchaseForm
+            materials={materials ?? []}
+            onSaved={() => {
+              setView({ kind: "list" });
+              void load();
+            }}
+          />
+        </Sheet>
+      )}
+
+      {view.kind === "expenseForm" && (
+        <Sheet
+          title="Catat Biaya Operasional"
+          onClose={() => setView({ kind: "list" })}
+        >
+          <ExpenseForm
+            accounts={expenseAccounts ?? []}
+            template={view.kind === "expenseForm" ? view.template : undefined}
+            onSaved={() => {
+              setView({ kind: "list" });
+              void load();
+            }}
+          />
+        </Sheet>
       )}
     </div>
   );

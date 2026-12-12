@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Banknote,
   CheckCircle2,
+  ChevronRight,
   Landmark,
   Minus,
   Plus,
@@ -20,14 +21,17 @@ import {
   ShoppingCart,
   Trash2,
   Undo2,
-  X,
 } from "lucide-react";
+import Sheet from "../components/Sheet";
+import ProductPhoto from "../components/ProductPhoto";
 import { formatRupiah, parseRupiahInput } from "../lib/format";
 import {
   hppListCategories,
   hppListProducts,
   posCommitSale,
   posGetSale,
+  posListCategories,
+  posListProducts,
   posListSales,
   posVoidSale,
   printerPrintReceipt,
@@ -36,11 +40,21 @@ import {
 import type {
   PaymentMethod,
   PosCheckoutInput,
+  PosProduct,
   ProductCategory,
-  ProductWithHpp,
   SaleDetail,
   SaleSummary,
 } from "../../../../packages/shared/src/index";
+
+// What a POS product card needs. `recipeCount` / `lowMargin` are
+// Owner-only display hints for the margin pills — they are only ever
+// filled from the Owner's `hpp_list_products` response, never from the
+// cashier-safe `pos_list_products` payload, so a cashier never sees a
+// margin signal (M10).
+interface PosCatalogProduct extends PosProduct {
+  recipeCount?: number;
+  lowMargin?: boolean;
+}
 
 type Segment = "kasir" | "riwayat";
 
@@ -86,55 +100,30 @@ function Pill({ tone, label }: { tone: "profit" | "warning" | "muted"; label: st
         : "text-text-secondary";
   return (
     <span
-      className={`inline-block rounded-full bg-bg-subtle px-2 py-0.5 text-[11px] font-semibold uppercase leading-4 tracking-wide ${toneClass}`}
+      className={`inline-block whitespace-nowrap rounded-full bg-bg-subtle px-2 py-0.5 text-[11px] font-semibold uppercase leading-4 tracking-wide ${toneClass}`}
     >
       {label}
     </span>
   );
 }
 
-function Sheet({
-  title,
-  onClose,
-  children,
+// showManageHint: only the Owner can add products, so only the Owner
+// sees the "add more products" hint under a small catalog. Cashiers see
+// the grid as-is — no fake products are ever shown to fill it.
+// isOwner: the Owner keeps the full `hpp_list_products` catalog (with
+// margin pills); a Cashier loads the cashier-safe `pos_list_products`
+// catalog instead — the old code called the Owner-only command for both
+// roles, so a logged-in cashier could not load the catalog at all (M10
+// fix for the latent M9 bug).
+export default function PosPage({
+  showManageHint = false,
+  isOwner = false,
 }: {
-  title: string;
-  onClose: () => void;
-  children: React.ReactNode;
+  showManageHint?: boolean;
+  isOwner?: boolean;
 }) {
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/50"
-      onClick={onClose}
-      role="presentation"
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="max-h-[85vh] w-full max-w-[480px] overflow-y-auto rounded-t-2xl bg-bg-surface p-4 pb-6"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-bold leading-6">{title}</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Tutup"
-            className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
-          >
-            <X className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-          </button>
-        </div>
-        <div className="mt-4">{children}</div>
-      </div>
-    </div>
-  );
-}
-
-export default function PosPage() {
   const [segment, setSegment] = useState<Segment>("kasir");
-  const [products, setProducts] = useState<ProductWithHpp[] | null>(null);
+  const [products, setProducts] = useState<PosCatalogProduct[] | null>(null);
   const [categories, setCategories] = useState<ProductCategory[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -162,13 +151,35 @@ export default function PosPage() {
   const loadCatalog = useCallback(async () => {
     setError(null);
     try {
-      const [p, c] = await Promise.all([hppListProducts(), hppListCategories()]);
-      setProducts(p);
-      setCategories(c);
+      if (isOwner) {
+        // Owner path unchanged: full list with HPP data, mapped down
+        // to the card fields (margin pills stay Owner-only).
+        const [full, c] = await Promise.all([hppListProducts(), hppListCategories()]);
+        setProducts(
+          full.map((p) => ({
+            id: p.id,
+            categoryId: p.categoryId,
+            categoryName: p.categoryName,
+            name: p.name,
+            sellingPrice: p.sellingPrice,
+            isActive: p.isActive,
+            photoPath: p.photoPath,
+            recipeCount: p.recipe.length,
+            lowMargin: p.lowMargin,
+          })),
+        );
+        setCategories(c);
+      } else {
+        // Cashier path (M10): cashier-safe catalog — no HPP, cost,
+        // recipe, or margin field anywhere in the payload.
+        const [p, c] = await Promise.all([posListProducts(), posListCategories()]);
+        setProducts(p);
+        setCategories(c);
+      }
     } catch (err) {
       setError(ipcErrorMessage(err));
     }
-  }, []);
+  }, [isOwner]);
 
   const loadSales = useCallback(async () => {
     setSalesError(null);
@@ -188,7 +199,7 @@ export default function PosPage() {
   }, [segment, loadSales]);
 
   const productById = useMemo(() => {
-    const map = new Map<string, ProductWithHpp>();
+    const map = new Map<string, PosCatalogProduct>();
     for (const p of products ?? []) map.set(p.id, p);
     return map;
   }, [products]);
@@ -196,7 +207,7 @@ export default function PosPage() {
   const cartLines = useMemo(() => {
     return Object.entries(cart)
       .map(([productId, qty]) => ({ product: productById.get(productId), qty }))
-      .filter((line): line is { product: ProductWithHpp; qty: number } => line.product !== undefined && line.qty > 0);
+      .filter((line): line is { product: PosCatalogProduct; qty: number } => line.product !== undefined && line.qty > 0);
   }, [cart, productById]);
 
   const cartCount = cartLines.reduce((sum, line) => sum + line.qty, 0);
@@ -357,7 +368,7 @@ export default function PosPage() {
           <p className="mt-1 text-sm font-medium leading-5 text-text-secondary">
             {completedSale.receiptNumber} · {paymentLabel(completedSale.paymentMethod)}
           </p>
-          <p className="numeric mt-4 text-3xl font-bold leading-9">
+          <p className="num-hero mt-4">
             {formatRupiah(completedSale.grandTotalAmount)}
           </p>
           {completedSale.paymentMethod === "CASH" && (
@@ -434,7 +445,7 @@ export default function PosPage() {
         <div className="rounded-xl border border-border-subtle bg-bg-surface p-4">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <h1 className="text-lg font-bold leading-6">{sale.receiptNumber}</h1>
+              <h1 className="numeric text-lg font-bold leading-6">{sale.receiptNumber}</h1>
               <p className="mt-1 text-sm font-medium leading-5 text-text-secondary">
                 {sale.saleDate} · Kasir {sale.cashierName}
               </p>
@@ -451,10 +462,10 @@ export default function PosPage() {
                 <div>
                   <p className="font-semibold leading-5">{item.productName}</p>
                   <p className="numeric mt-0.5 font-medium leading-5 text-text-secondary">
-                    {item.qty} x {formatRupiah(item.unitPrice)}
+                    {item.qty} x {formatRupiah(item.unitSellingPrice)}
                   </p>
                 </div>
-                <p className="numeric font-semibold leading-5">{formatRupiah(item.lineTotal)}</p>
+                <p className="numeric font-semibold leading-5">{formatRupiah(item.lineRevenueTotal)}</p>
               </li>
             ))}
           </ul>
@@ -487,12 +498,16 @@ export default function PosPage() {
                 <dd className="numeric font-semibold">{formatRupiah(sale.changeAmount)}</dd>
               </div>
             )}
-            <div className="flex justify-between">
-              <dt className="font-medium text-text-secondary">Laba kotor</dt>
-              <dd className="numeric font-semibold text-status-profit">
-                {formatRupiah(sale.grossProfitAmount)}
-              </dd>
-            </div>
+            {/* Gross profit is Owner-only (M10): the cashier sees the
+                sale totals, never the margin on it. */}
+            {isOwner && (
+              <div className="flex justify-between">
+                <dt className="font-medium text-text-secondary">Laba kotor</dt>
+                <dd className="numeric font-semibold text-status-profit">
+                  {formatRupiah(sale.grossProfitAmount)}
+                </dd>
+              </div>
+            )}
           </dl>
           {sale.status === "VOIDED" && sale.voidReason && (
             <p className="mt-4 text-sm font-medium leading-5 text-text-secondary">
@@ -520,61 +535,67 @@ export default function PosPage() {
               <Share2 className="h-5 w-5" strokeWidth={1.75} aria-hidden />
               Bagikan Struk
             </button>
-            {voiding ? (
-              <div className="rounded-xl border border-border-subtle bg-bg-surface p-4">
-                <label className="block">
-                  <span className="text-xs font-semibold leading-4 text-text-secondary">
-                    Alasan pembatalan (wajib diisi)
-                  </span>
-                  <input
-                    type="text"
-                    value={voidReason}
-                    onChange={(e) => setVoidReason(e.target.value)}
-                    placeholder="Contoh: pelanggan salah pesan"
-                    className="mt-1 min-h-12 w-full rounded-xl border border-border-subtle bg-bg-surface px-3 text-sm font-medium text-text-primary outline-none focus:border-brand-primary"
-                  />
-                </label>
-                {voidError && (
-                  <p role="alert" className="mt-2 text-sm font-medium leading-5 text-status-danger">
-                    {voidError}
-                  </p>
-                )}
-                <div className="mt-3 flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setVoiding(false);
-                      setVoidReason("");
-                      setVoidError(null);
-                    }}
-                    className="min-h-12 flex-1 rounded-xl border border-border-subtle bg-bg-surface text-sm font-semibold text-text-primary"
-                  >
-                    Urungkan
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleVoid()}
-                    className="min-h-12 flex-1 rounded-xl border border-status-danger bg-bg-surface text-sm font-semibold text-status-danger"
-                  >
-                    Ya, Batalkan
-                  </button>
-                </div>
-                <p className="mt-2 text-xs leading-4 text-text-secondary">
-                  Pembatalan mengembalikan stok bahan dan membalik jurnal penjualan.
-                  Transaksi tetap tercatat sebagai dibatalkan.
-                </p>
-              </div>
-            ) : (
+            <button
+              type="button"
+              onClick={() => setVoiding(true)}
+              className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-status-danger bg-bg-surface text-sm font-semibold text-status-danger"
+            >
+              <Undo2 className="h-5 w-5" strokeWidth={1.75} aria-hidden />
+              Batalkan Transaksi
+            </button>
+          </>
+        )}
+        {voiding && (
+          <Sheet
+            title="Batalkan Transaksi"
+            onClose={() => {
+              setVoiding(false);
+              setVoidReason("");
+              setVoidError(null);
+            }}
+          >
+            <label className="block">
+              <span className="text-xs font-semibold leading-4 text-text-secondary">
+                Alasan pembatalan (wajib diisi)
+              </span>
+              <input
+                type="text"
+                value={voidReason}
+                onChange={(e) => setVoidReason(e.target.value)}
+                placeholder="Contoh: pelanggan salah pesan"
+                className="mt-1 min-h-12 w-full rounded-xl border border-border-subtle bg-bg-surface px-3 text-sm font-medium text-text-primary outline-none focus:border-brand-primary"
+              />
+            </label>
+            {voidError && (
+              <p role="alert" className="mt-2 text-sm font-medium leading-5 text-status-danger">
+                {voidError}
+              </p>
+            )}
+            <div className="mt-3 flex gap-2">
               <button
                 type="button"
-                onClick={() => setVoiding(true)}
-                className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-status-danger bg-bg-surface text-sm font-semibold text-status-danger"
+                onClick={() => {
+                  setVoiding(false);
+                  setVoidReason("");
+                  setVoidError(null);
+                }}
+                className="min-h-12 flex-1 rounded-xl border border-border-subtle bg-bg-surface text-sm font-semibold text-text-primary"
               >
-                <Undo2 className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-                Batalkan Transaksi
+                Urungkan
               </button>
-            )}
-          </>
+              <button
+                type="button"
+                onClick={() => void handleVoid()}
+                className="min-h-12 flex-1 rounded-xl border border-status-danger bg-bg-surface text-sm font-semibold text-status-danger"
+              >
+                Ya, Batalkan
+              </button>
+            </div>
+            <p className="mt-2 text-xs leading-4 text-text-secondary">
+              Pembatalan mengembalikan stok bahan dan membalik jurnal penjualan.
+              Transaksi tetap tercatat sebagai dibatalkan.
+            </p>
+          </Sheet>
         )}
         {printNote && (
           <p role="status" className="text-sm font-medium leading-5 text-text-secondary">
@@ -704,6 +725,12 @@ export default function PosPage() {
                     aria-label={`Tambah ${product.name} ke keranjang`}
                     className="flex min-h-28 flex-col justify-between rounded-xl border border-border-subtle bg-bg-surface p-3 text-left"
                   >
+                    <ProductPhoto
+                      productId={product.id}
+                      photoPath={product.photoPath}
+                      alt={product.name}
+                      className="mb-2 h-20 w-full rounded-lg"
+                    />
                     <span className="flex flex-col gap-1">
                       <span className="text-sm font-semibold leading-5">{product.name}</span>
                       <span className="numeric text-sm font-medium leading-5 text-text-secondary">
@@ -711,7 +738,10 @@ export default function PosPage() {
                       </span>
                     </span>
                     <span className="mt-2 flex items-center justify-between gap-1">
-                      {product.recipe.length === 0 ? (
+                      {/* Margin pills are Owner-only (M10): the cashier
+                          catalog carries no recipe/margin data, so
+                          recipeCount is undefined and no pill renders. */}
+                      {product.recipeCount === undefined ? null : product.recipeCount === 0 ? (
                         <Pill tone="muted" label="Tanpa Resep" />
                       ) : product.lowMargin ? (
                         <Pill tone="warning" label="Low Margin" />
@@ -719,8 +749,8 @@ export default function PosPage() {
                         <Pill tone="profit" label="Profit" />
                       )}
                       {qtyInCart > 0 && (
-                        <span className="numeric flex h-7 min-w-7 items-center justify-center rounded-full bg-brand-primary px-2 text-xs font-bold text-brand-on-primary">
-                          {qtyInCart}
+                        <span className="numeric rounded-full bg-brand-primary px-2 py-1 text-xs font-bold text-brand-on-primary">
+                          ×{qtyInCart} di keranjang
                         </span>
                       )}
                     </span>
@@ -730,18 +760,29 @@ export default function PosPage() {
             </div>
           )}
 
+          {showManageHint && filteredProducts.length > 0 && filteredProducts.length < 3 && (
+            <p className="mt-3 text-sm font-medium leading-5 text-text-secondary">
+              Katalog baru berisi {filteredProducts.length} produk. Tambah produk
+              lain di tab Produk &amp; HPP agar kasir lebih lengkap.
+            </p>
+          )}
+
           {cartCount > 0 && (
             <button
               type="button"
               onClick={() => setCartOpen(true)}
-              className="fixed bottom-16 left-1/2 z-30 flex h-14 w-full max-w-[480px] -translate-x-1/2 items-center justify-between border-t border-border-subtle bg-bg-surface px-4"
+              className="fixed bottom-16 left-1/2 z-30 flex h-14 w-[calc(100%-2rem)] max-w-[448px] -translate-x-1/2 items-center justify-between gap-2 rounded-full bg-brand-primary px-4 text-brand-on-primary shadow-lg"
               aria-label={`Lihat keranjang, ${cartCount} item, total ${formatRupiah(subtotal)}`}
             >
               <span className="flex items-center gap-2 text-sm font-semibold">
                 <ShoppingCart className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-                Keranjang · {cartCount} item
+                <span className="numeric">{cartCount}</span> item
               </span>
-              <span className="numeric text-sm font-bold">{formatRupiah(subtotal)}</span>
+              <span className="flex items-center gap-2">
+                <span className="numeric text-sm font-bold">{formatRupiah(subtotal)}</span>
+                <span className="text-sm font-semibold">Lihat Keranjang</span>
+                <ChevronRight className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+              </span>
             </button>
           )}
         </>
@@ -776,11 +817,11 @@ export default function PosPage() {
                     className="flex w-full items-center justify-between gap-2 rounded-xl border border-border-subtle bg-bg-surface p-4 text-left"
                   >
                     <span className="min-w-0">
-                      <span className="block truncate text-sm font-semibold leading-5">
+                      <span className="numeric block truncate text-sm font-semibold leading-5">
                         {sale.receiptNumber}
                       </span>
                       <span className="mt-0.5 block text-xs font-medium leading-4 text-text-secondary">
-                        {sale.saleDate} · {sale.cashierName} · {sale.itemCount} item ·{" "}
+                        {sale.saleDate} · {sale.cashierName} · <span className="numeric">{sale.itemCount}</span> item ·{" "}
                         {paymentLabel(sale.paymentMethod)}
                       </span>
                     </span>
@@ -817,13 +858,21 @@ export default function PosPage() {
                     key={line.product.id}
                     className="flex items-center justify-between gap-2 rounded-xl border border-border-subtle bg-bg-surface p-3"
                   >
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-semibold leading-5">
-                        {line.product.name}
-                      </p>
-                      <p className="numeric mt-0.5 text-sm font-medium leading-5 text-text-secondary">
-                        {formatRupiah(line.product.sellingPrice)}
-                      </p>
+                    <div className="flex min-w-0 items-center gap-3">
+                      <ProductPhoto
+                        productId={line.product.id}
+                        photoPath={line.product.photoPath}
+                        alt={line.product.name}
+                        className="h-12 w-12 shrink-0 rounded-lg"
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold leading-5">
+                          {line.product.name}
+                        </p>
+                        <p className="numeric mt-0.5 text-sm font-medium leading-5 text-text-secondary">
+                          {formatRupiah(line.product.sellingPrice)}
+                        </p>
+                      </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <button
@@ -898,7 +947,7 @@ export default function PosPage() {
                 className="mt-4 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary"
               >
                 <Banknote className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-                Bayar · {formatRupiah(grandTotal)}
+                Bayar · <span className="numeric">{formatRupiah(grandTotal)}</span>
               </button>
             </>
           )}
@@ -921,7 +970,7 @@ export default function PosPage() {
             )}
             <div className="flex justify-between">
               <dt className="font-semibold">Total bayar</dt>
-              <dd className="numeric text-base font-bold">{formatRupiah(grandTotal)}</dd>
+              <dd className="num-hero">{formatRupiah(grandTotal)}</dd>
             </div>
           </dl>
 
@@ -1028,7 +1077,7 @@ export default function PosPage() {
             className="mt-4 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary disabled:opacity-50"
           >
             <ReceiptText className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-            {paying ? "Memproses..." : `Konfirmasi Bayar · ${formatRupiah(grandTotal)}`}
+            {paying ? "Memproses..." : <>Konfirmasi Bayar · <span className="numeric">{formatRupiah(grandTotal)}</span></>}
           </button>
           <p className="mt-2 text-xs leading-4 text-text-secondary">
             Transaksi tercatat sekali saja — tombol yang ditekan dua kali tidak membuat

@@ -2,23 +2,30 @@
 // riil live. Semua angka datang dari IPC Rust; halaman ini tidak pernah
 // mengarang produk, harga, atau HPP. Produk tanpa resep ditandai jujur
 // sebagai TANPA RESEP sampai pengguna mengisi resepnya.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Camera,
   ChevronRight,
+  ImagePlus,
   Layers,
   Package,
   Plus,
   Trash2,
-  X,
 } from "lucide-react";
+import Sheet from "../components/Sheet";
+import ProductPhoto from "../components/ProductPhoto";
 import { formatRupiah, parseRupiahInput } from "../lib/format";
+import { processProductPhoto } from "../lib/photo";
+import type { ProcessedPhoto } from "../lib/photo";
 import {
   hppListCategories,
   hppListMaterials,
   hppListProducts,
   hppUpsertMaterial,
   hppUpsertProductRecipe,
+  productRemovePhoto,
+  productSetPhoto,
 } from "../lib/ipc";
 import type {
   ProductCategory,
@@ -43,7 +50,7 @@ function Pill({ tone, label }: { tone: "profit" | "warning" | "muted"; label: st
         : "text-text-secondary";
   return (
     <span
-      className={`inline-block rounded-full bg-bg-subtle px-2.5 py-1 text-[11px] font-semibold uppercase leading-3.5 tracking-wide ${toneClass}`}
+      className={`inline-block whitespace-nowrap rounded-full bg-bg-subtle px-2.5 py-1 text-[11px] font-semibold uppercase leading-3.5 tracking-wide ${toneClass}`}
     >
       {label}
     </span>
@@ -90,16 +97,15 @@ function RupiahField({
 }
 
 // ---------------------------------------------------------------------------
-// Material form
+// Material form (M9, Task C): rendered inside the shared Sheet by the page,
+// never as a full-page replacement of the list.
 // ---------------------------------------------------------------------------
 
 function MaterialForm({
   initial,
-  onCancel,
   onSaved,
 }: {
   initial?: RawMaterial;
-  onCancel: () => void;
   onSaved: () => void;
 }) {
   const [sku, setSku] = useState(initial?.sku ?? "");
@@ -155,20 +161,7 @@ function MaterialForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4 px-4 pt-2">
-      <div className="flex items-center justify-between">
-        <h2 className="text-[15px] font-bold leading-6">
-          {initial ? "Ubah Bahan Baku" : "Tambah Bahan Baku"}
-        </h2>
-        <button
-          type="button"
-          onClick={onCancel}
-          aria-label="Tutup formulir"
-          className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
-        >
-          <X className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-        </button>
-      </div>
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
       {initial && (
         <p className="text-sm font-medium leading-5 text-text-secondary">
           Stok saat ini{" "}
@@ -247,15 +240,29 @@ function MaterialForm({
         </Field>
       </div>
       <RupiahField
-        label="Harga Satuan Saat Ini (per satuan dasar)"
+        label={`Harga per 1 ${baseUnit.trim() || "satuan dasar"}`}
         value={unitCost}
         onChange={setUnitCost}
       />
       <p className="text-xs leading-4 text-text-secondary">
-        1 {purchaseUnit.trim() || "satuan beli"} ={" "}
-        {conversionFactor === "" ? "?" : conversionFactor}{" "}
-        {baseUnit.trim() || "satuan dasar"}. Harga satuan dipakai menghitung HPP
-        semua produk yang memakai bahan ini.
+        Isi dengan harga PER 1 {baseUnit.trim() || "satuan dasar"} — bukan harga
+        per {purchaseUnit.trim() || "satuan beli"}. Harga ini yang dikalikan
+        jumlah pakai di resep untuk menghitung HPP.
+        {Number.isFinite(Number.parseFloat(conversionFactor)) &&
+          Number.parseFloat(conversionFactor) > 0 &&
+          unitCost > 0 && (
+            <>
+              {" "}
+              Periksa: 1 {purchaseUnit.trim() || "satuan beli"} ={" "}
+              <span className="numeric">
+                {formatRupiah(
+                  Math.round(unitCost * Number.parseFloat(conversionFactor)),
+                )}
+              </span>
+              . Bila angka ini tidak masuk akal dibanding harga beli yang
+              dibayar, harga per satuan di atas salah isi.
+            </>
+          )}
       </p>
       {formError && (
         <p role="alert" className="text-sm font-medium leading-5 text-status-danger">
@@ -274,7 +281,12 @@ function MaterialForm({
 }
 
 // ---------------------------------------------------------------------------
-// Product editor (BOM + production cost)
+// Product editor (BOM + production cost). Rendered inside the shared Sheet
+// by the page (M9, Task C), never as a full-page replacement of the list.
+// Photo (M9, Task B): picked here, but uploaded only when the product is
+// saved — a cancelled edit discards the photo too. A new product has no
+// id until the recipe is saved, so the photo upload runs after the
+// upsert, using the returned product id.
 // ---------------------------------------------------------------------------
 
 interface DraftLine {
@@ -287,13 +299,11 @@ function ProductEditor({
   initial,
   materials,
   categories,
-  onCancel,
   onSaved,
 }: {
   initial?: ProductWithHpp;
   materials: RawMaterial[];
   categories: ProductCategory[];
-  onCancel: () => void;
   onSaved: () => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
@@ -315,6 +325,39 @@ function ProductEditor({
   const [nextKey, setNextKey] = useState((initial?.recipe ?? []).length);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  // Photo (M9, Task B): held locally until save. pendingPhoto is the
+  // downscaled image to upload; removePhoto marks an existing photo for
+  // removal; photoPreview is the immediate local preview.
+  const [pendingPhoto, setPendingPhoto] = useState<ProcessedPhoto | null>(null);
+  const [removePhoto, setRemovePhoto] = useState(false);
+  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  async function handlePickPhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const processed = await processProductPhoto(file);
+      setPendingPhoto(processed);
+      setPhotoPreview(processed.previewUrl);
+      setRemovePhoto(false);
+      setPhotoError(null);
+    } catch (err) {
+      setPhotoError(
+        err instanceof Error ? err.message : "Tidak dapat memproses foto.",
+      );
+    }
+  }
+
+  function handleRemovePhoto() {
+    setPendingPhoto(null);
+    setPhotoPreview(null);
+    setRemovePhoto(true);
+    setPhotoError(null);
+  }
 
   // Live preview uses the same formula as Rust (DESIGN.md §3.1): each
   // recipe line is ceiled, then the production cost is added.
@@ -375,7 +418,29 @@ function ProductEditor({
       ingredients,
     };
     try {
-      await hppUpsertProductRecipe(input);
+      const saved = await hppUpsertProductRecipe(input);
+      // Photo applies only after the product exists (new products get
+      // their id here). A photo failure keeps the sheet open with the
+      // error — the recipe itself is already saved, and saving again
+      // retries just the photo.
+      try {
+        if (removePhoto) {
+          await productRemovePhoto(saved.id);
+        } else if (pendingPhoto) {
+          await productSetPhoto({
+            productId: saved.id,
+            mimeType: pendingPhoto.mimeType,
+            base64: pendingPhoto.base64,
+          });
+        }
+      } catch (photoErr) {
+        setFormError(
+          photoErr instanceof Error
+            ? `Produk tersimpan, tetapi foto gagal disimpan: ${photoErr.message}`
+            : "Produk tersimpan, tetapi foto gagal disimpan.",
+        );
+        return;
+      }
       onSaved();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Tidak dapat menyimpan produk.");
@@ -385,20 +450,7 @@ function ProductEditor({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4 px-4 pt-2">
-      <div className="flex items-center justify-between">
-        <h2 className="text-[15px] font-bold leading-6">
-          {initial ? "Ubah Produk & Resep" : "Tambah Produk"}
-        </h2>
-        <button
-          type="button"
-          onClick={onCancel}
-          aria-label="Tutup editor produk"
-          className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
-        >
-          <X className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-        </button>
-      </div>
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
       <div className="grid grid-cols-2 gap-3">
         <Field label="Nama Produk">
           <input
@@ -439,6 +491,82 @@ function ProductEditor({
           value={unitProductionCost}
           onChange={setUnitProductionCost}
         />
+      </div>
+
+      <div>
+        <span className="text-xs font-semibold leading-4 text-text-secondary">
+          Foto Produk (opsional)
+        </span>
+        <div className="mt-1 flex items-center gap-3">
+          {photoPreview ? (
+            <img
+              src={photoPreview}
+              alt="Pratinjau foto produk"
+              className="h-20 w-20 rounded-xl object-cover"
+            />
+          ) : (
+            <ProductPhoto
+              productId={initial?.id ?? ""}
+              photoPath={removePhoto ? null : (initial?.photoPath ?? null)}
+              alt={name.trim() || "Produk"}
+              className="h-20 w-20 rounded-xl"
+            />
+          )}
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => galleryInputRef.current?.click()}
+              className="flex min-h-10 items-center gap-1 rounded-xl border border-border-subtle bg-bg-surface px-3 text-sm font-semibold text-text-primary"
+            >
+              <ImagePlus className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+              Pilih dari Galeri
+            </button>
+            <button
+              type="button"
+              onClick={() => cameraInputRef.current?.click()}
+              className="flex min-h-10 items-center gap-1 rounded-xl border border-border-subtle bg-bg-surface px-3 text-sm font-semibold text-text-primary"
+            >
+              <Camera className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+              Ambil Foto
+            </button>
+            {(photoPreview || initial?.photoPath) && !removePhoto && (
+              <button
+                type="button"
+                onClick={handleRemovePhoto}
+                className="flex min-h-10 items-center gap-1 rounded-xl border border-status-danger bg-bg-surface px-3 text-sm font-semibold text-status-danger"
+              >
+                <Trash2 className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+                Hapus Foto
+              </button>
+            )}
+          </div>
+        </div>
+        <input
+          ref={galleryInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          aria-label="Pilih foto produk dari galeri"
+          onChange={(e) => void handlePickPhoto(e)}
+        />
+        <input
+          ref={cameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          aria-label="Ambil foto produk dengan kamera"
+          onChange={(e) => void handlePickPhoto(e)}
+        />
+        {photoError && (
+          <p role="alert" className="mt-2 text-sm font-medium leading-5 text-status-danger">
+            {photoError}
+          </p>
+        )}
+        <p className="mt-1 text-xs leading-4 text-text-secondary">
+          Foto disimpan saat produk disimpan. Foto diperkecil otomatis
+          (maksimal 512px, JPEG).
+        </p>
       </div>
 
       <div>
@@ -523,14 +651,22 @@ function ProductEditor({
                     <span className="shrink-0 text-sm font-medium text-text-secondary">
                       {material?.baseUnitLabel ?? ""}
                     </span>
-                    {material && line.usageQty !== "" && (
-                      <span className="numeric shrink-0 text-sm font-semibold">
+                  </div>
+                  {material && line.usageQty !== "" && (
+                    <p className="numeric mt-1 text-xs leading-4 text-text-secondary">
+                      {formatQty(Number.parseFloat(line.usageQty || "0"))}{" "}
+                      {material.baseUnitLabel} ×{" "}
+                      {formatRupiah(material.currentUnitCost)} ={" "}
+                      <span className="font-semibold text-text-primary">
                         {formatRupiah(
-                          Math.ceil(Number.parseFloat(line.usageQty || "0") * material.currentUnitCost),
+                          Math.ceil(
+                            Number.parseFloat(line.usageQty || "0") *
+                              material.currentUnitCost,
+                          ),
                         )}
                       </span>
-                    )}
-                  </div>
+                    </p>
+                  )}
                 </li>
               );
             })}
@@ -623,38 +759,8 @@ export default function ProductsPage() {
 
   const loading = materials === null || products === null || categories === null;
 
-  if (editingMaterial !== null) {
-    return (
-      <div className="pb-6 pt-6">
-        <MaterialForm
-          initial={editingMaterial === "new" ? undefined : editingMaterial}
-          onCancel={() => setEditingMaterial(null)}
-          onSaved={() => {
-            setEditingMaterial(null);
-            void load();
-          }}
-        />
-      </div>
-    );
-  }
-
-  if (editingProduct !== null) {
-    return (
-      <div className="pb-6 pt-6">
-        <ProductEditor
-          initial={editingProduct === "new" ? undefined : editingProduct}
-          materials={materials ?? []}
-          categories={categories ?? []}
-          onCancel={() => setEditingProduct(null)}
-          onSaved={() => {
-            setEditingProduct(null);
-            void load();
-          }}
-        />
-      </div>
-    );
-  }
-
+  // M9, Task C: the forms open as bottom sheets over the list — the list
+  // stays mounted behind them, so the user never loses their place.
   return (
     <div className="flex flex-col gap-4 px-4 pt-6">
       <div>
@@ -736,8 +842,7 @@ export default function ProductsPage() {
                             {m.name}
                           </span>
                           <span className="mt-0.5 block text-xs leading-4 text-text-secondary">
-                            {m.sku} · 1 {m.purchaseUnitLabel} = {formatQty(m.conversionFactor)}{" "}
-                            {m.baseUnitLabel}
+                            {m.sku} · 1 {m.purchaseUnitLabel} = <span className="numeric">{formatQty(m.conversionFactor)} {m.baseUnitLabel}</span>
                           </span>
                         </span>
                         <ChevronRight
@@ -754,7 +859,9 @@ export default function ProductsPage() {
                           </span>
                         </span>
                         <span className="text-sm leading-5">
-                          <span className="font-medium text-text-secondary">Harga satuan </span>
+                          <span className="font-medium text-text-secondary">
+                            Harga per 1 {m.baseUnitLabel}{" "}
+                          </span>
                           <span className="numeric font-semibold">
                             {formatRupiah(m.currentUnitCost)}
                           </span>
@@ -809,12 +916,20 @@ export default function ProductsPage() {
                     className="w-full rounded-xl border border-border-subtle bg-bg-surface p-4 text-left"
                   >
                     <span className="flex items-start justify-between gap-2">
-                      <span>
-                        <span className="block text-[15px] font-semibold leading-6">
-                          {p.name}
-                        </span>
-                        <span className="mt-0.5 block text-xs leading-4 text-text-secondary">
-                          {p.sku} · {p.categoryName}
+                      <span className="flex min-w-0 items-start gap-3">
+                        <ProductPhoto
+                          productId={p.id}
+                          photoPath={p.photoPath}
+                          alt={p.name}
+                          className="h-14 w-14 shrink-0 rounded-lg"
+                        />
+                        <span className="min-w-0">
+                          <span className="block text-[15px] font-semibold leading-6">
+                            {p.name}
+                          </span>
+                          <span className="mt-0.5 block text-xs leading-4 text-text-secondary">
+                            {p.sku} · {p.categoryName}
+                          </span>
                         </span>
                       </span>
                       <ChevronRight
@@ -868,7 +983,7 @@ export default function ProductsPage() {
                         <Package className="h-4 w-4" strokeWidth={1.75} aria-hidden />
                         {p.recipe.length === 0
                           ? "Resep belum diisi"
-                          : `${p.recipe.length} bahan · ${formatRupiah(p.materialHpp)} bahan`}
+                          : <><span className="numeric">{p.recipe.length}</span> bahan · HPP bahan <span className="numeric">{formatRupiah(p.materialHpp)}</span></>}
                       </span>
                     </span>
                   </button>
@@ -877,6 +992,38 @@ export default function ProductsPage() {
             </ul>
           )}
         </>
+      )}
+
+      {editingMaterial !== null && (
+        <Sheet
+          title={editingMaterial === "new" ? "Tambah Bahan Baku" : "Ubah Bahan Baku"}
+          onClose={() => setEditingMaterial(null)}
+        >
+          <MaterialForm
+            initial={editingMaterial === "new" ? undefined : editingMaterial}
+            onSaved={() => {
+              setEditingMaterial(null);
+              void load();
+            }}
+          />
+        </Sheet>
+      )}
+
+      {editingProduct !== null && (
+        <Sheet
+          title={editingProduct === "new" ? "Tambah Produk" : "Ubah Produk & Resep"}
+          onClose={() => setEditingProduct(null)}
+        >
+          <ProductEditor
+            initial={editingProduct === "new" ? undefined : editingProduct}
+            materials={materials ?? []}
+            categories={categories ?? []}
+            onSaved={() => {
+              setEditingProduct(null);
+              void load();
+            }}
+          />
+        </Sheet>
       )}
     </div>
   );

@@ -6,8 +6,10 @@
 // (tanggal 1 s.d. hari ini) / Kustom. Neraca memakai satu tanggal
 // per-tanggal (as-of), bukan rentang.
 // Ekspor (FR-FIN-04, P1): CSV nyata dari Rust (RFC 4180, Rupiah bilangan
-// bulat) — Unduh atau Salin. PDF tidak dibuat sebagai file: tombol Cetak
-// membuka dialog print sistem dan pengguna memilih Simpan sebagai PDF.
+// bulat) — Unduh atau Salin. PDF juga file nyata sejak M7: Rust menulis
+// file .pdf (pdf.rs, tanpa crate baru) ke folder yang dipilih Owner dan
+// tombol menampilkan lokasi tersimpannya. Tombol "Cetak" lama memanggil
+// window.print(), yang tidak bekerja di WebView Android — dihapus.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -18,8 +20,10 @@ import {
   Scale,
 } from "lucide-react";
 import { formatRupiah } from "../lib/format";
+import Sheet from "../components/Sheet";
 import {
   reportExportCsv,
+  reportExportPdf,
   reportGetBalanceSheet,
   reportGetCashFlow,
   reportGetProfitLoss,
@@ -85,7 +89,9 @@ function Row({
   label: string;
   amount: number;
   bold?: boolean;
-  sub?: string;
+  // ReactNode, not string (M8): numbers inside a sub-line must render
+  // in tabular mono, which a plain string cannot do.
+  sub?: React.ReactNode;
 }) {
   return (
     <div className="flex items-baseline justify-between gap-3 py-2">
@@ -110,7 +116,7 @@ function SectionTitle({ children }: { children: string }) {
   );
 }
 
-export default function ReportsPage() {
+export default function ReportsPage({ embedded = false }: { embedded?: boolean }) {
   const [tab, setTab] = useState<ReportTab>("profit_loss");
   const [preset, setPreset] = useState<Preset>("month");
   const [customStart, setCustomStart] = useState(firstOfMonthIso());
@@ -123,6 +129,14 @@ export default function ReportsPage() {
   const [error, setError] = useState<string | null>(null);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  // M7: folder tujuan file PDF (default folder Unduhan Android). Bila
+  // folder tidak ada atau tidak bisa ditulis, perintah Rust gagal dengan
+  // pesan yang jelas — tidak ada dialog file picker di build ini.
+  const [pdfDir, setPdfDir] = useState("/storage/emulated/0/Download");
+  // M9, Task C: the PDF destination folder is chosen in a sheet, not in
+  // an inline input in the page flow.
+  const [pdfSheetOpen, setPdfSheetOpen] = useState(false);
+  const [savedPdfPath, setSavedPdfPath] = useState<string | null>(null);
 
   const range = useMemo(() => {
     const today = todayIso();
@@ -193,6 +207,45 @@ export default function ReportsPage() {
     }
   }
 
+  // Simpan laporan yang sedang tampil sebagai file PDF nyata (M7).
+  // Rust menulis file ke folder yang dipilih; lokasi tersimpan
+  // ditampilkan agar Owner bisa menemukannya di aplikasi file.
+  // Returns true on success (the caller closes the sheet).
+  async function handleExportPdf(): Promise<boolean> {
+    setExporting(true);
+    setExportMessage(null);
+    setSavedPdfPath(null);
+    try {
+      const result = await reportExportPdf({
+        reportKind: exportKind,
+        startDate: range.start,
+        endDate: range.end,
+        asOfDate: asOf,
+        destinationDir: pdfDir.trim(),
+      });
+      setSavedPdfPath(result.filePath);
+      setExportMessage(`PDF tersimpan sebagai ${result.fileName}.`);
+      return true;
+    } catch (e) {
+      setExportMessage(
+        e instanceof Error ? `Ekspor gagal: ${e.message}` : "Ekspor PDF gagal.",
+      );
+      return false;
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function handleCopyPdfPath() {
+    if (!savedPdfPath) return;
+    try {
+      await navigator.clipboard.writeText(savedPdfPath);
+      setExportMessage("Lokasi file PDF disalin ke clipboard.");
+    } catch {
+      setExportMessage("Tidak dapat menyalin lokasi file.");
+    }
+  }
+
   const periodText = presetLabel(preset, range.start, range.end, asOf, tab);
   const emptyNote =
     tab === "profit_loss"
@@ -202,7 +255,11 @@ export default function ReportsPage() {
         : false;
 
   return (
-    <div className="flex flex-col gap-4 px-4 pb-24 pt-4">
+    // embedded (M8): rendered inside Pengaturan > Laporan, where the
+    // Settings page already provides the outer padding and the back
+    // button — so this view drops its own px-4/pt-4 to avoid double
+    // padding. Standalone it keeps its own spacing.
+    <div className={`flex flex-col gap-4 pb-24 ${embedded ? "" : "px-4 pt-4"}`}>
       <header>
         <h1 className="text-xl font-bold leading-7">Laporan</h1>
         <p className="mt-1 text-sm font-medium leading-5 text-text-secondary">
@@ -210,7 +267,7 @@ export default function ReportsPage() {
         </p>
       </header>
 
-      <div className="no-print flex flex-col gap-3">
+      <div className="flex flex-col gap-3">
         <div
           role="tablist"
           aria-label="Jenis laporan"
@@ -356,19 +413,13 @@ export default function ReportsPage() {
         <div id="print-area" className="rounded-xl border border-border-subtle bg-bg-surface p-4">
           {tab === "profit_loss" && pl ? (
             <>
-              <div className="print-only hidden">
-                <p className="text-base font-bold leading-6">Laporan Laba Rugi</p>
-                <p className="numeric mt-0.5 text-xs leading-4 text-text-secondary">
-                  {periodText}
-                </p>
-              </div>
               <div className="flex items-baseline justify-between gap-3">
                 <div>
                   <p className="text-sm font-medium leading-5 text-text-secondary">
                     Laba Bersih
                   </p>
                   <p
-                    className={`numeric mt-1 text-xl font-bold leading-7 ${moneyClass(pl.netProfit)}`}
+                    className={`num-hero mt-1 ${moneyClass(pl.netProfit)}`}
                   >
                     {formatRupiah(pl.netProfit)}
                   </p>
@@ -387,7 +438,7 @@ export default function ReportsPage() {
                 label="Laba Kotor"
                 amount={pl.grossProfit}
                 bold
-                sub={`Margin kotor ${pl.grossMarginPct}%`}
+                sub={<>Margin kotor <span className="numeric">{pl.grossMarginPct}%</span></>}
               />
               <SectionTitle>Biaya Operasional</SectionTitle>
               {pl.overhead.length === 0 ? (
@@ -406,7 +457,7 @@ export default function ReportsPage() {
               )}
               <Row label="Total Biaya Operasional" amount={-pl.totalOverhead} bold />
               <SectionTitle>Hasil</SectionTitle>
-              <Row label="Laba Bersih" amount={pl.netProfit} bold sub={`Margin bersih ${pl.netMarginPct}%`} />
+              <Row label="Laba Bersih" amount={pl.netProfit} bold sub={<>Margin bersih <span className="numeric">{pl.netMarginPct}%</span></>} />
               <p className="mt-3 text-xs leading-4 text-text-secondary">
                 <span className="numeric">{pl.journalCount}</span> jurnal pada periode ini.
               </p>
@@ -415,12 +466,6 @@ export default function ReportsPage() {
 
           {tab === "cash_flow" && cf ? (
             <>
-              <div className="print-only hidden">
-                <p className="text-base font-bold leading-6">Laporan Arus Kas</p>
-                <p className="numeric mt-0.5 text-xs leading-4 text-text-secondary">
-                  {periodText}
-                </p>
-              </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="rounded-xl bg-bg-subtle p-3">
                   <p className="text-xs font-semibold leading-4 text-text-secondary">
@@ -444,7 +489,7 @@ export default function ReportsPage() {
                   key={account.accountCode}
                   label={account.accountName}
                   amount={account.closing}
-                  sub={`Awal ${formatRupiah(account.opening)} · Masuk ${formatRupiah(account.inflow)} · Keluar ${formatRupiah(account.outflow)}`}
+                  sub={<>Awal <span className="numeric">{formatRupiah(account.opening)}</span> · Masuk <span className="numeric">{formatRupiah(account.inflow)}</span> · Keluar <span className="numeric">{formatRupiah(account.outflow)}</span></>}
                 />
               ))}
               <SectionTitle>Arus Kas Operasional</SectionTitle>
@@ -460,7 +505,7 @@ export default function ReportsPage() {
                       <Row
                         label={row.sourceLabel}
                         amount={row.netFlow}
-                        sub={`Masuk ${formatRupiah(row.inflow)} · Keluar ${formatRupiah(row.outflow)}`}
+                        sub={<>Masuk <span className="numeric">{formatRupiah(row.inflow)}</span> · Keluar <span className="numeric">{formatRupiah(row.outflow)}</span></>}
                       />
                     </div>
                   ))
@@ -478,7 +523,7 @@ export default function ReportsPage() {
                       <Row
                         label={row.sourceLabel}
                         amount={row.netFlow}
-                        sub={`Masuk ${formatRupiah(row.inflow)} · Keluar ${formatRupiah(row.outflow)}`}
+                        sub={<>Masuk <span className="numeric">{formatRupiah(row.inflow)}</span> · Keluar <span className="numeric">{formatRupiah(row.outflow)}</span></>}
                       />
                     </div>
                   ))
@@ -492,12 +537,6 @@ export default function ReportsPage() {
 
           {tab === "balance_sheet" && bs ? (
             <>
-              <div className="print-only hidden">
-                <p className="text-base font-bold leading-6">Neraca</p>
-                <p className="numeric mt-0.5 text-xs leading-4 text-text-secondary">
-                  {periodText}
-                </p>
-              </div>
               <div className="flex items-center justify-between gap-3">
                 <p className="text-sm font-semibold leading-5">
                   {bs.balanced ? "Seimbang" : "Tidak Seimbang"}
@@ -594,7 +633,7 @@ export default function ReportsPage() {
       ) : null}
 
       {!loading && !error ? (
-        <div className="no-print flex flex-col gap-2">
+        <div className="flex flex-col gap-2">
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
@@ -617,16 +656,36 @@ export default function ReportsPage() {
           </div>
           <button
             type="button"
-            onClick={() => window.print()}
-            className="flex min-h-12 w-full items-center justify-center gap-1 rounded-xl border border-border-subtle bg-bg-surface text-sm font-semibold"
+            disabled={exporting}
+            onClick={() => setPdfSheetOpen(true)}
+            className="flex min-h-12 w-full items-center justify-center gap-1 rounded-xl border border-border-subtle bg-bg-surface text-sm font-semibold disabled:opacity-50"
           >
             <Printer className="h-5 w-5" strokeWidth={1.75} aria-hidden />
-            Cetak / Simpan PDF
+            Simpan PDF
           </button>
+          {savedPdfPath && (
+            <div className="rounded-xl border border-border-subtle bg-bg-surface p-3">
+              <p className="text-xs font-semibold leading-4 text-text-secondary">
+                PDF tersimpan di:
+              </p>
+              <p className="mt-1 break-all text-sm font-medium leading-5">
+                {savedPdfPath}
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleCopyPdfPath()}
+                className="mt-2 flex min-h-10 items-center gap-1 rounded-lg border border-border-subtle bg-bg-surface px-3 text-sm font-semibold"
+              >
+                <Copy className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+                Salin Lokasi
+              </button>
+            </div>
+          )}
           <p className="flex items-start gap-2 text-xs leading-4 text-text-secondary">
             <Scale className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden />
-            PDF dibuat lewat dialog print sistem (pilih Simpan sebagai PDF).
-            CSV memakai format standar dengan Rupiah sebagai bilangan bulat.
+            PDF disimpan sebagai file .pdf di folder yang dipilih, dengan angka
+            yang sama seperti di layar. CSV memakai format standar dengan
+            Rupiah sebagai bilangan bulat.
           </p>
           {exportMessage ? (
             <p role="status" className="text-sm font-medium leading-5">
@@ -635,6 +694,42 @@ export default function ReportsPage() {
           ) : null}
         </div>
       ) : null}
+
+      {pdfSheetOpen && (
+        <Sheet title="Simpan PDF" onClose={() => setPdfSheetOpen(false)}>
+          <div className="flex flex-col gap-3">
+            <label className="block">
+              <span className="text-xs font-semibold leading-4 text-text-secondary">
+                Folder tujuan file PDF
+              </span>
+              <input
+                type="text"
+                value={pdfDir}
+                onChange={(e) => setPdfDir(e.target.value)}
+                placeholder="/storage/emulated/0/Download"
+                className="mt-1 min-h-12 w-full rounded-xl border border-border-subtle bg-bg-surface px-3 text-sm font-medium text-text-primary outline-none placeholder:text-text-secondary focus:border-brand-primary"
+              />
+            </label>
+            {exportMessage && (
+              <p role="status" className="text-sm font-medium leading-5">
+                {exportMessage}
+              </p>
+            )}
+            <button
+              type="button"
+              disabled={exporting || pdfDir.trim() === ""}
+              onClick={async () => {
+                const ok = await handleExportPdf();
+                if (ok) setPdfSheetOpen(false);
+              }}
+              className="flex min-h-12 w-full items-center justify-center gap-1 rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary disabled:opacity-50"
+            >
+              <Printer className="h-5 w-5" strokeWidth={1.75} aria-hidden />
+              {exporting ? "Menyimpan PDF…" : "Simpan PDF"}
+            </button>
+          </div>
+        </Sheet>
+      )}
     </div>
   );
 }
