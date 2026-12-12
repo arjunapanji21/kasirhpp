@@ -3,8 +3,9 @@
 // Archive format (.khpp.bak):
 //   magic "KHPPBAK1" (8 bytes) | salt (16) | nonce (12) | AES-256-GCM ciphertext
 //   plaintext = ZIP archive containing `export_snapshot.db` + `manifest.json`
+//     + `photos/<product_id>.jpg` for every product that has a photo (M9)
 // manifest.json: {schema_version, app_version, exported_at, store_name,
-//   sha256, record_counts}
+//   sha256, record_counts, photo_count}
 // The encryption key is 32 bytes from Argon2id over either the owner's
 // custom backup password or, for the Standard 1-Tap Portable Backup, the
 // built-in portable recovery seed below.
@@ -81,6 +82,8 @@ pub const BACKUP_TABLES: [&str; 17] = [
 /// Integrity manifest stored inside every backup (DATABASE.md §4.2).
 /// `sha256` covers the snapshot bytes only; `is_password_protected`
 /// tells the UI whether to ask for a password before restoring.
+/// `photo_count` (M9) is how many product photos are in the archive;
+/// `#[serde(default)]` so backups written before M9 still parse (0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub schema_version: i64,
@@ -90,6 +93,8 @@ pub struct BackupManifest {
     pub sha256: String,
     pub record_counts: BTreeMap<String, i64>,
     pub is_password_protected: bool,
+    #[serde(default)]
+    pub photo_count: i64,
 }
 
 /// Result of a successful export (returned to the UI and to backup_history).
@@ -101,6 +106,9 @@ pub struct BackupExportInfo {
     pub exported_at: String,
     pub total_rows: i64,
     pub record_counts: BTreeMap<String, i64>,
+    /// Product photos copied into the archive (M9). 0 for backups of
+    /// products without photos, and for old archives.
+    pub photo_count: i64,
 }
 
 /// Result of a successful restore (returned to the UI after verification).
@@ -115,6 +123,8 @@ pub struct BackupRestoreInfo {
     pub total_rows: i64,
     pub record_counts: BTreeMap<String, i64>,
     pub rollback_file: Option<String>,
+    /// Product photos extracted back into the app data dir (M9).
+    pub photo_count: i64,
 }
 
 fn now_iso(conn: &Connection) -> Result<String, CoreError> {
@@ -218,10 +228,15 @@ pub fn verify_database_file(path: &Path) -> Result<BTreeMap<String, i64>, CoreEr
 /// Export the live database to a `.khpp.bak` file (FR-BAK-01).
 /// The connection is checkpointed first so the snapshot has no pending
 /// WAL frames, then `VACUUM INTO` produces the clean snapshot.
+/// `photos_dir` (M9) is the app data dir's `photos/` folder: every
+/// product photo it holds is copied into the archive (missing files are
+/// skipped, never a failed export). Pass `None` only in tests that do
+/// not exercise photos.
 pub fn export_backup(
     conn: &Connection,
     out_path: &Path,
     password: Option<&str>,
+    photos_dir: Option<&Path>,
 ) -> Result<BackupExportInfo, CoreError> {
     let (secret, is_password_protected) = key_secret(password);
     let exported_at = now_iso(conn)?;
@@ -241,9 +256,16 @@ pub fn export_backup(
     std::fs::create_dir_all(&tmp_dir).map_err(|err| {
         CoreError::BackupFailed(format!("cannot create temp directory: {err}"))
     })?;
-    let result = export_backup_inner(conn, &tmp_dir, &store_name, &exported_at, is_password_protected);
+    let result = export_backup_inner(
+        conn,
+        &tmp_dir,
+        &store_name,
+        &exported_at,
+        is_password_protected,
+        photos_dir,
+    );
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    let (zip_bytes, sha256, counts) = result?;
+    let (zip_bytes, sha256, counts, photo_count) = result?;
 
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
@@ -281,6 +303,7 @@ pub fn export_backup(
         exported_at,
         total_rows: total_rows(&counts),
         record_counts: counts,
+        photo_count,
     })
 }
 
@@ -290,7 +313,8 @@ fn export_backup_inner(
     store_name: &str,
     exported_at: &str,
     is_password_protected: bool,
-) -> Result<(Vec<u8>, String, BTreeMap<String, i64>), CoreError> {
+    photos_dir: Option<&Path>,
+) -> Result<(Vec<u8>, String, BTreeMap<String, i64>, i64), CoreError> {
     let snapshot_path = tmp_dir.join("export_snapshot.db");
     let escaped = snapshot_path.to_string_lossy().replace('\'', "''");
     conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
@@ -304,6 +328,24 @@ fn export_backup_inner(
     // file that is actually archived — not the live database.
     let counts = verify_database_file(&snapshot_path)?;
 
+    // M9: collect product photos BEFORE the manifest is written, so the
+    // manifest photo_count is exact. A photo file missing from disk
+    // (deleted outside the app) is skipped, never a failed export.
+    let mut photo_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Some(dir) = photos_dir {
+        for (_product_id, file_name) in crate::photo::product_photo_paths(conn)? {
+            if file_name.contains('/')
+                || file_name.contains('\\')
+                || file_name.contains("..")
+            {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(dir.join(&file_name)) {
+                photo_entries.push((file_name, bytes));
+            }
+        }
+    }
+
     let manifest = BackupManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
         app_version: APP_VERSION.to_string(),
@@ -312,6 +354,7 @@ fn export_backup_inner(
         sha256: sha256.clone(),
         record_counts: counts.clone(),
         is_password_protected,
+        photo_count: photo_entries.len() as i64,
     };
     let manifest_json = serde_json::to_vec(&manifest).map_err(|err| {
         CoreError::BackupFailed(format!("cannot serialize manifest: {err}"))
@@ -332,22 +375,33 @@ fn export_backup_inner(
     zip_writer
         .write_all(&manifest_json)
         .map_err(|err| CoreError::BackupFailed(format!("cannot build archive: {err}")))?;
+    for (file_name, bytes) in &photo_entries {
+        zip_writer
+            .start_file(format!("photos/{file_name}"), options)
+            .map_err(|err| CoreError::BackupFailed(format!("cannot build archive: {err}")))?;
+        zip_writer
+            .write_all(bytes)
+            .map_err(|err| CoreError::BackupFailed(format!("cannot build archive: {err}")))?;
+    }
     let zip_bytes = zip_writer
         .finish()
         .map_err(|err| CoreError::BackupFailed(format!("cannot build archive: {err}")))?
         .into_inner();
-    Ok((zip_bytes, sha256, counts))
+    Ok((zip_bytes, sha256, counts, photo_entries.len() as i64))
 }
 
 /// Decrypt a backup file and validate its contents. Returns the raw
-/// snapshot bytes and the manifest. Fails with BackupCorrupt — never a
-/// partial result — when the file is not a backup, the password is wrong,
-/// the manifest is missing, the SHA-256 does not match, or the schema
-/// version is newer than this app understands.
+/// snapshot bytes, the manifest, and the product photo entries
+/// (`photos/<file name>` → bytes, M9). Fails with BackupCorrupt — never
+/// a partial result — when the file is not a backup, the password is
+/// wrong, the manifest is missing, the SHA-256 does not match, or the
+/// schema version is newer than this app understands. Photo entry names
+/// are validated to plain file names; anything else is ignored, never
+/// trusted as a path.
 fn decrypt_backup(
     backup_path: &Path,
     password: Option<&str>,
-) -> Result<(Vec<u8>, BackupManifest), CoreError> {
+) -> Result<(Vec<u8>, BackupManifest, Vec<(String, Vec<u8>)>), CoreError> {
     let corrupt = |msg: String| CoreError::BackupCorrupt(msg);
     let file_bytes = std::fs::read(backup_path).map_err(|_| {
         corrupt("backup file cannot be read".to_string())
@@ -406,7 +460,32 @@ fn decrypt_backup(
             "backup snapshot does not match its manifest checksum".to_string(),
         ));
     }
-    Ok((snapshot_bytes, manifest))
+    // M9: photo entries are optional — old backups have none, and a
+    // tampered entry name (anything but a plain file name under
+    // photos/) is skipped, never written to disk.
+    let mut photos: Vec<(String, Vec<u8>)> = Vec::new();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(|_| {
+            corrupt("backup archive is corrupt".to_string())
+        })?;
+        let name = file.name().to_string();
+        let Some(file_name) = name.strip_prefix("photos/") else {
+            continue;
+        };
+        if file_name.is_empty()
+            || file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name.contains("..")
+        {
+            continue;
+        }
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).map_err(|_| {
+            corrupt("backup photo cannot be read".to_string())
+        })?;
+        photos.push((file_name.to_string(), buf));
+    }
+    Ok((snapshot_bytes, manifest, photos))
 }
 
 /// Read a backup's manifest without touching the live database
@@ -417,7 +496,7 @@ pub fn inspect_backup(
     backup_path: &Path,
     password: Option<&str>,
 ) -> Result<BackupManifest, CoreError> {
-    let (_snapshot, manifest) = decrypt_backup(backup_path, password)?;
+    let (_snapshot, manifest, _photos) = decrypt_backup(backup_path, password)?;
     Ok(manifest)
 }
 
@@ -436,7 +515,7 @@ pub fn restore_backup_file(
     backup_path: &Path,
     password: Option<&str>,
 ) -> Result<BackupRestoreInfo, CoreError> {
-    let (snapshot_bytes, manifest) = decrypt_backup(backup_path, password)?;
+    let (snapshot_bytes, manifest, photos) = decrypt_backup(backup_path, password)?;
 
     let tmp_dir = std::env::temp_dir()
         .join(format!("khpp-restore-{}", uuid::Uuid::new_v4()));
@@ -495,6 +574,25 @@ pub fn restore_backup_file(
 
     match swap_result {
         Ok(new_counts) => {
+            // M9: restore the photo files next to the new database.
+            // Only after the swap succeeded — a failed restore must not
+            // touch the photos of the database it leaves behind. Files
+            // are merged (overwritten by name): a photo file from the
+            // previous database that no restored product references is
+            // left on disk, unreferenced and harmless, rather than
+            // deleted — the rollback database copy cannot bring it back
+            // if the user later restores the other way.
+            let photos_dir = crate::photo::photos_dir_for(db_path);
+            let mut photo_count: i64 = 0;
+            if !photos.is_empty() {
+                if std::fs::create_dir_all(&photos_dir).is_ok() {
+                    for (file_name, bytes) in &photos {
+                        if std::fs::write(photos_dir.join(file_name), bytes).is_ok() {
+                            photo_count += 1;
+                        }
+                    }
+                }
+            }
             // strftime('now') needs a connection; an in-memory one is
             // enough for the timestamp.
             let mem = Connection::open_in_memory().map_err(|err| {
@@ -512,6 +610,7 @@ pub fn restore_backup_file(
                 } else {
                     None
                 },
+                photo_count,
             })
         }
         Err(err) => {
@@ -599,7 +698,7 @@ mod tests {
 
         let out = backup_path(&_dir, "test.khpp.bak");
         let conn = open_database(&db_path).expect("reopen");
-        let info = export_backup(&conn, &out, Some("rahasia-kuat"))
+        let info = export_backup(&conn, &out, Some("rahasia-kuat"), None)
             .expect("export with password");
         assert!(info.is_password_protected);
         assert_eq!(info.total_rows, total_rows(&before));
@@ -643,7 +742,7 @@ mod tests {
         drop(conn);
         let out = backup_path(&_dir, "portable.khpp.bak");
         let conn = open_database(&db_path).expect("reopen");
-        let info = export_backup(&conn, &out, None).expect("portable export");
+        let info = export_backup(&conn, &out, None, None).expect("portable export");
         assert!(!info.is_password_protected);
         drop(conn);
         let restore_dir = tempfile::tempdir().expect("restore dir");
@@ -661,7 +760,7 @@ mod tests {
         drop(conn);
         let out = backup_path(&_dir, "pw.khpp.bak");
         let conn = open_database(&db_path).expect("reopen");
-        export_backup(&conn, &out, Some("kata-sandi-benar")).expect("export");
+        export_backup(&conn, &out, Some("kata-sandi-benar"), None).expect("export");
         drop(conn);
 
         assert!(matches!(
@@ -691,7 +790,7 @@ mod tests {
         drop(conn);
         let out = backup_path(&_dir, "corrupt.khpp.bak");
         let conn = open_database(&db_path).expect("reopen");
-        export_backup(&conn, &out, Some("pw")).expect("export");
+        export_backup(&conn, &out, Some("pw"), None).expect("export");
         drop(conn);
 
         // Flip bytes inside the ciphertext (not the header).
@@ -720,7 +819,7 @@ mod tests {
         drop(conn);
         let out = backup_path(&_dir, "tamper.khpp.bak");
         let conn = open_database(&db_path).expect("reopen");
-        export_backup(&conn, &out, None).expect("export");
+        export_backup(&conn, &out, None, None).expect("export");
         drop(conn);
 
         // Decrypt, rewrite the manifest with a wrong checksum, re-encrypt
@@ -785,7 +884,7 @@ mod tests {
         // leave the live database (and its rollback copy) intact.
         let out = backup_path(&_dir, "good.khpp.bak");
         let conn = open_database(&db_path).expect("reopen");
-        export_backup(&conn, &out, Some("benar")).expect("export");
+        export_backup(&conn, &out, Some("benar"), None).expect("export");
         drop(conn);
         let live_before = std::fs::read(&db_path).expect("read live db");
         assert!(matches!(
@@ -806,7 +905,7 @@ mod tests {
         drop(conn);
         let out = backup_path(&_dir, "inspect.khpp.bak");
         let conn = open_database(&db_path).expect("reopen");
-        let info = export_backup(&conn, &out, Some("pw")).expect("export");
+        let info = export_backup(&conn, &out, Some("pw"), None).expect("export");
         drop(conn);
         let live_before = std::fs::read(&db_path).expect("read live db");
         let manifest = inspect_backup(&out, Some("pw")).expect("inspect");
@@ -816,5 +915,78 @@ mod tests {
         assert_eq!(manifest.store_name, "KasirHPP Store");
         assert_eq!(manifest.record_counts["operational_expenses"], 1);
         assert_eq!(std::fs::read(&db_path).expect("read live db"), live_before);
+    }
+
+    #[test]
+    fn round_trip_includes_product_photos() {
+        use crate::catalog::{upsert_product_recipe, ProductRecipeInput, RecipeIngredientInput};
+        use crate::photo::{encode_base64_standard, photos_dir_for, set_product_photo};
+
+        let (_dir, mut conn, db_path) = test_db();
+        populate(&mut conn);
+        let material_id = conn
+            .query_row("SELECT id FROM raw_materials WHERE sku = 'ROTI'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .expect("material id");
+        let product = upsert_product_recipe(
+            &mut conn,
+            &ProductRecipeInput {
+                product_id: None,
+                sku: "RB-001".to_string(),
+                name: "Roti Bakar Cokelat".to_string(),
+                category_id: "cat-food-01".to_string(),
+                selling_price: 15000,
+                unit_production_cost: 1000,
+                ingredients: vec![RecipeIngredientInput {
+                    material_id,
+                    usage_qty: 2.0,
+                }],
+            },
+        )
+        .expect("product");
+        let photos_dir = photos_dir_for(&db_path);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend_from_slice(b"photo-bytes-for-backup-test");
+        let base64 = encode_base64_standard(&jpeg);
+        set_product_photo(&mut conn, &photos_dir, &product.id, "image/jpeg", &base64)
+            .expect("set photo");
+        drop(conn);
+
+        let out = backup_path(&_dir, "photos.khpp.bak");
+        let conn = open_database(&db_path).expect("reopen");
+        let info = export_backup(&conn, &out, Some("pw"), Some(&photos_dir)).expect("export");
+        assert_eq!(info.photo_count, 1);
+        drop(conn);
+        let manifest = inspect_backup(&out, Some("pw")).expect("inspect");
+        assert_eq!(manifest.photo_count, 1);
+
+        // Restore into a fresh location: the photo file must come back
+        // with the database, and the restored product must reference it.
+        let restore_dir = tempfile::tempdir().expect("restore dir");
+        let restored_path = restore_dir.path().join("kasirhpp.db");
+        let restored = restore_backup_file(&restored_path, &out, Some("pw"))
+            .expect("restore with photo");
+        assert_eq!(restored.photo_count, 1);
+        let restored_photos_dir = photos_dir_for(&restored_path);
+        let restored_file = restored_photos_dir.join(format!("{}.jpg", product.id));
+        assert!(restored_file.exists(), "photo file restored");
+        assert_eq!(std::fs::read(&restored_file).expect("read photo"), jpeg);
+        let conn = open_database(&restored_path).expect("reopen restored");
+        let restored_product =
+            crate::catalog::get_product_with_hpp(&conn, &product.id).expect("product");
+        assert_eq!(
+            restored_product.photo_path.as_deref(),
+            Some(format!("{}.jpg", product.id).as_str())
+        );
+    }
+
+    #[test]
+    fn old_manifest_without_photo_count_still_parses() {
+        // Backups written before M9 have no photo_count field; serde's
+        // default must keep them readable (0 photos).
+        let json = r#"{"schema_version":1,"app_version":"1.0.0","exported_at":"2026-12-11T00:00:00Z","store_name":"KasirHPP Store","sha256":"abc","record_counts":{},"is_password_protected":false}"#;
+        let manifest: BackupManifest = serde_json::from_str(json).expect("parse old manifest");
+        assert_eq!(manifest.photo_count, 0);
     }
 }

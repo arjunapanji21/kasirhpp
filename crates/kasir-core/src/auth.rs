@@ -9,12 +9,21 @@ use rand::rngs::OsRng;
 
 use crate::CoreError;
 
+// PIN length — single backend source of truth (M8). The frontend
+// mirrors it in apps/kasirhpp/src/lib/pin.ts (PIN_LENGTH = 6); the
+// two must stay in sync. DESIGN.md §3.2 says 6 digits; §5.1 used to
+// say "4–6 digits" — corrected to 6 in M8, because the 4-digit PINs
+// (1234 Owner / 1111 Kasir) existed only in the UI prototype's demo
+// login, never in the real app. No real PIN path ever accepted 4
+// digits; validate_pin_format has required exactly 6 since M1.
+pub const PIN_LENGTH: usize = 6;
+
 pub fn validate_pin_format(pin: &str) -> Result<(), CoreError> {
-    if pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit()) {
+    if pin.len() == PIN_LENGTH && pin.bytes().all(|b| b.is_ascii_digit()) {
         Ok(())
     } else {
         Err(CoreError::InvalidPin(
-            "PIN must be exactly 6 ASCII digits".to_string(),
+            format!("PIN must be exactly {PIN_LENGTH} ASCII digits"),
         ))
     }
 }
@@ -115,10 +124,22 @@ mod tests {
 
     #[test]
     fn invalid_pins_rejected() {
-        for pin in ["12345", "1234567", "12345a", "", "123 56", "１２３４５６"] {
+        // 4 digits (the prototype demo PINs 1234/1111), 5, 7, non-digit,
+        // blank, space, and full-width digits are all rejected.
+        for pin in ["1234", "12345", "1234567", "12345a", "", "123 56", "１２３４５６"] {
             assert!(validate_pin_format(pin).is_err(), "PIN {pin:?} must be rejected");
             assert!(hash_pin(pin).is_err(), "PIN {pin:?} must not hash");
         }
+    }
+
+    #[test]
+    fn pin_length_is_six() {
+        // The one length every PIN path (onboarding, login, cashier
+        // create/reset) must agree on. The frontend mirrors it in
+        // apps/kasirhpp/src/lib/pin.ts; keep both at 6.
+        assert_eq!(PIN_LENGTH, 6);
+        assert!(validate_pin_format("123456").is_ok());
+        assert!(validate_pin_format("1234").is_err());
     }
 
     #[test]
