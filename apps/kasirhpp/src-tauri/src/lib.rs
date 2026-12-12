@@ -13,10 +13,10 @@
 // sample-data toggle, which the docs never define.
 
 use kasir_core::{
-    auth, backup, catalog, ledger, license, migrate, purchases, receipt, reports, sales,
+    auth, backup, catalog, ledger, license, migrate, pdf, purchases, receipt, reports, sales,
     staff, CoreError, BackupExportInfo, BackupManifest, BackupRestoreInfo, ExpenseAccount,
     ExpenseTemplate, JournalLine, JournalSource, LicensePayload, OperationalExpense,
-    OperationalExpenseInput, PriceHistoryEntry, ProductRecipeInput, ProductWithHpp,
+    OperationalExpenseInput, PosProduct, PriceHistoryEntry, ProductRecipeInput, ProductWithHpp,
     PurchaseReceiptDetail, PurchaseReceiptInput, PurchaseReceiptSummary, RawMaterial,
     RawMaterialInput, SaleCheckoutInput, SaleDetail, SaleSummary, StaffUser,
 };
@@ -275,6 +275,8 @@ pub struct BackupExportResult {
     pub exported_at: String,
     pub record_counts: std::collections::BTreeMap<String, i64>,
     pub is_portable: bool,
+    /// Product photos copied into the archive (M9).
+    pub photo_count: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,6 +288,8 @@ pub struct BackupManifestInfo {
     pub store_name: String,
     pub is_portable: bool,
     pub record_counts: std::collections::BTreeMap<String, i64>,
+    /// Product photos stored in the archive (M9). 0 for old backups.
+    pub photo_count: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -295,6 +299,8 @@ pub struct BackupRestoreResult {
     pub store_name: String,
     pub record_counts: std::collections::BTreeMap<String, i64>,
     pub rollback_file: Option<String>,
+    /// Product photos extracted back into the app data dir (M9).
+    pub photo_count: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -568,13 +574,21 @@ fn onboarding_complete_setup(
 // session itself only exists after onboarding or PIN login. There is
 // still no mandatory login gate on app launch — that is a v1.0 gap,
 // recorded in PROJECT_PLAN.md M6.
+//
+// The pos_* commands (pos_commit_sale, pos_list_products,
+// pos_list_categories, pos_list_sales, pos_get_sale, printer_*) carry no
+// guard: POS is the Cashier's job, and their payloads contain no cost
+// data (pos_list_products returns PosProduct, which has no HPP field).
+// The pure check below is unit-tested so a future edit that gates a
+// pos_* command by mistake fails a test instead of breaking the
+// cashier's POS silently.
 // ---------------------------------------------------------------------------
 
-fn require_owner(state: &tauri::State<AppState>, area: &str) -> Result<(), IpcError> {
-    let session = state
-        .session
-        .lock()
-        .map_err(|_| db_error("Session lock is unavailable. Restart the app and try again."))?;
+/// Pure role check behind `require_owner`, kept free of Tauri types so
+/// it can be unit-tested: a stored Cashier session is rejected, an
+/// Owner session and a missing session (single-owner device, M1 flow)
+/// are allowed.
+fn check_owner_role(session: &Option<SessionContext>, area: &str) -> Result<(), IpcError> {
     if let Some(ctx) = session.as_ref() {
         if ctx.role != "OWNER" {
             return Err(IpcError {
@@ -584,6 +598,14 @@ fn require_owner(state: &tauri::State<AppState>, area: &str) -> Result<(), IpcEr
         }
     }
     Ok(())
+}
+
+fn require_owner(state: &tauri::State<AppState>, area: &str) -> Result<(), IpcError> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|_| db_error("Session lock is unavailable. Restart the app and try again."))?;
+    check_owner_role(&session, area)
 }
 
 // Who a mutating command is recorded as: the logged-in session user, or —
@@ -821,6 +843,80 @@ fn hpp_upsert_product_recipe(
 }
 
 // ---------------------------------------------------------------------------
+// Product photos (M9). Photos are Owner-managed: set/remove are
+// Owner-only, but reading is open to every role — the photo is shown on
+// the POS screen itself, so it is display data, not a secret. The
+// cashier POS catalog gap flagged in M9 (cashier could read photos but
+// not list products) is fixed in M10 by `pos_list_products`.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductPhotoUploadRequest {
+    pub product_id: String,
+    pub mime_type: String,
+    /// Base64 of the (frontend-downscaled) JPEG/PNG bytes, without any
+    /// data-URL prefix.
+    pub base64: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductPhotoData {
+    pub mime_type: String,
+    /// Ready to use as an <img> src.
+    pub data_url: String,
+}
+
+#[tauri::command]
+fn product_set_photo(
+    state: tauri::State<AppState>,
+    req: ProductPhotoUploadRequest,
+) -> IpcResult<ProductWithHpp> {
+    require_owner(&state, "HPP, bahan baku, dan resep")?;
+    let mut conn = lock_db(&state)?;
+    let photos_dir = kasir_core::photos_dir_for(&state.db_path);
+    let product = kasir_core::set_product_photo(
+        &mut conn,
+        &photos_dir,
+        &req.product_id,
+        &req.mime_type,
+        &req.base64,
+    )
+    .map_err(core_error)?;
+    ok(product)
+}
+
+#[tauri::command]
+fn product_remove_photo(
+    state: tauri::State<AppState>,
+    product_id: String,
+) -> IpcResult<ProductWithHpp> {
+    require_owner(&state, "HPP, bahan baku, dan resep")?;
+    let mut conn = lock_db(&state)?;
+    let photos_dir = kasir_core::photos_dir_for(&state.db_path);
+    let product =
+        kasir_core::remove_product_photo(&mut conn, &photos_dir, &product_id).map_err(core_error)?;
+    ok(product)
+}
+
+#[tauri::command]
+fn product_photo_data(
+    state: tauri::State<AppState>,
+    product_id: String,
+) -> IpcResult<ProductPhotoData> {
+    // No require_owner: cashiers must see photos on the POS screen.
+    let conn = lock_db(&state)?;
+    let photos_dir = kasir_core::photos_dir_for(&state.db_path);
+    let (mime_type, base64) =
+        kasir_core::product_photo_data(&conn, &photos_dir, &product_id).map_err(core_error)?;
+    ok(ProductPhotoData {
+        mime_type: mime_type.clone(),
+        data_url: format!("data:{mime_type};base64,{base64}"),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Purchases & expenses (M3, real). All purchase_* and expense_* commands
 // are Owner-only (DESIGN.md §1.2): a stored Cashier session is rejected
 // at the boundary.
@@ -917,6 +1013,34 @@ fn pos_commit_sale(state: tauri::State<AppState>, req: SaleCheckoutInput) -> Ipc
     ok(sale)
 }
 
+/// Cashier-safe POS catalog (M10 fix for the latent M9 bug). The old
+/// catalog call, `hpp_list_products`, is Owner-only, so a logged-in
+/// cashier could not load the POS catalog at all. This command returns
+/// `PosProduct` rows — id, name, selling price, availability, category,
+/// photo — with no HPP, cost, recipe, or margin field anywhere in the
+/// payload, so it carries no `require_owner` guard: Owner and Cashier
+/// sessions may both call it. The Owner path keeps using the full
+/// `hpp_list_products` list.
+#[tauri::command]
+fn pos_list_products(state: tauri::State<AppState>) -> IpcResult<Vec<PosProduct>> {
+    let conn = lock_db(&state)?;
+    let products = catalog::list_products_for_pos(&conn).map_err(core_error)?;
+    ok(products)
+}
+
+/// Category chips for the POS catalog filter (M10). Categories carry no
+/// cost data (id + name only), but the existing `hpp_list_categories`
+/// is Owner-only, so the cashier catalog load failed on it too.
+/// Same open pattern as `pos_list_products`.
+#[tauri::command]
+fn pos_list_categories(
+    state: tauri::State<AppState>,
+) -> IpcResult<Vec<catalog::ProductCategory>> {
+    let conn = lock_db(&state)?;
+    let categories = catalog::list_categories(&conn).map_err(core_error)?;
+    ok(categories)
+}
+
 /// Void a sale (FR-POS-04, P1). Owner only in M4; the cashier-with-Owner-
 /// PIN override was planned for M6 but is out of M6 scope — it is a v1.0
 /// follow-up (PROJECT_PLAN.md M6). Stock and journals are reversed from
@@ -1006,6 +1130,38 @@ pub struct ReportExportResult {
     pub csv: String,
 }
 
+/// Request for a real PDF file (M7). The folder is a plain path the
+/// Owner types in — same pattern as the backup destination (M6).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportPdfRequest {
+    pub report_kind: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub as_of_date: String,
+    pub destination_dir: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportPdfResult {
+    pub file_name: String,
+    pub file_path: String,
+}
+
+/// Store profile for the Settings "Toko" menu (M7). Read-only in this
+/// build: editing the store profile has no command yet, and the UI says
+/// so instead of faking an edit form.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreProfile {
+    pub store_name: String,
+    pub store_address: String,
+    pub store_phone: String,
+    pub receipt_footer: String,
+    pub paper_width_mm: i64,
+}
+
 #[tauri::command]
 fn report_get_profit_loss(
     state: tauri::State<AppState>,
@@ -1069,6 +1225,57 @@ fn report_export_csv(
         _ => "kasirhpp-laporan.csv".to_string(),
     };
     ok(ReportExportResult { file_name, csv })
+}
+
+/// Write the current report as a real PDF file (M7, FR-FIN-04). The M5
+/// "Cetak / Simpan PDF" button called window.print(), which does nothing
+/// in the Android WebView — Arjuna reported it does not work. The PDF is
+/// now hand-rolled in kasir-core (pdf.rs, no new crates) and written to
+/// the folder the Owner chooses; the frontend shows the saved path.
+#[tauri::command]
+fn report_export_pdf(
+    state: tauri::State<AppState>,
+    req: ReportPdfRequest,
+) -> IpcResult<ReportPdfResult> {
+    require_owner(&state, "Laporan")?;
+    let conn = lock_db(&state)?;
+    let result = pdf::export_report_pdf(
+        &conn,
+        &req.report_kind,
+        &req.start_date,
+        &req.end_date,
+        &req.as_of_date,
+        &req.destination_dir,
+    )
+    .map_err(core_error)?;
+    ok(ReportPdfResult {
+        file_name: result.file_name,
+        file_path: result.file_path,
+    })
+}
+
+/// Store profile for the Settings "Toko" menu (M7). Owner-only.
+#[tauri::command]
+fn store_get_profile(state: tauri::State<AppState>) -> IpcResult<StoreProfile> {
+    require_owner(&state, "Pengaturan")?;
+    let conn = lock_db(&state)?;
+    let profile = conn
+        .query_row(
+            "SELECT store_name, store_address, store_phone, receipt_footer, paper_width_mm \
+             FROM store_settings WHERE id = 1",
+            [],
+            |row| {
+                Ok(StoreProfile {
+                    store_name: row.get(0)?,
+                    store_address: row.get(1)?,
+                    store_phone: row.get(2)?,
+                    receipt_footer: row.get(3)?,
+                    paper_width_mm: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|e| db_error(e))?;
+    ok(profile)
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,8 +1359,13 @@ fn backup_export_archive(
             }
         }
     };
-    let info: BackupExportInfo = backup::export_backup(&mut conn, &dest, password)
-        .map_err(core_error)?;
+    let info: BackupExportInfo = backup::export_backup(
+        &mut conn,
+        &dest,
+        password,
+        Some(&kasir_core::photos_dir_for(&state.db_path)),
+    )
+    .map_err(core_error)?;
     let file_name = dest
         .file_name()
         .and_then(|name| name.to_str())
@@ -1178,6 +1390,7 @@ fn backup_export_archive(
         exported_at: info.exported_at,
         record_counts: info.record_counts,
         is_portable: !info.is_password_protected,
+        photo_count: info.photo_count,
     })
 }
 
@@ -1197,6 +1410,7 @@ fn backup_inspect_archive(
         store_name: manifest.store_name,
         is_portable: !manifest.is_password_protected,
         record_counts: manifest.record_counts,
+        photo_count: manifest.photo_count,
     })
 }
 
@@ -1293,6 +1507,7 @@ fn backup_restore_archive(
         store_name: info.store_name,
         record_counts: info.record_counts,
         rollback_file: info.rollback_file,
+        photo_count: info.photo_count,
     })
 }
 
@@ -1458,6 +1673,9 @@ pub fn run() {
             hpp_list_products,
             hpp_get_product,
             hpp_upsert_product_recipe,
+            product_set_photo,
+            product_remove_photo,
+            product_photo_data,
             purchase_create,
             purchase_list,
             purchase_get,
@@ -1468,6 +1686,8 @@ pub fn run() {
             expense_templates_list,
             pos_commit_sale,
             pos_void_sale,
+            pos_list_products,
+            pos_list_categories,
             pos_list_sales,
             pos_get_sale,
             printer_print_receipt,
@@ -1476,6 +1696,8 @@ pub fn run() {
             report_get_cash_flow,
             report_get_balance_sheet,
             report_export_csv,
+            report_export_pdf,
+            store_get_profile,
             backup_export_archive,
             backup_inspect_archive,
             backup_restore_archive,
@@ -1488,4 +1710,62 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running KasirHPP");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(role: &str) -> Option<SessionContext> {
+        Some(SessionContext {
+            user_id: "user-1".to_string(),
+            full_name: "Uji".to_string(),
+            role: role.to_string(),
+            tier: "FREE".to_string(),
+        })
+    }
+
+    #[test]
+    fn owner_session_passes_owner_guard() {
+        assert!(check_owner_role(&session("OWNER"), "HPP, bahan baku, dan resep").is_ok());
+    }
+
+    #[test]
+    fn cashier_session_is_rejected_by_owner_guard() {
+        // M10: this is the guard that makes `hpp_list_products` fail
+        // for a cashier — the bug was that POS used that command, not
+        // that the guard itself was wrong.
+        let err = check_owner_role(&session("CASHIER"), "HPP, bahan baku, dan resep")
+            .expect_err("cashier must be rejected");
+        assert!(matches!(err.code, IpcErrorCode::ForbiddenRole));
+        assert!(err.message.contains("Kasir"));
+    }
+
+    #[test]
+    fn missing_session_is_allowed_by_owner_guard() {
+        // M1 single-owner-device behaviour, preserved: with no stored
+        // session (app just launched, no login gate yet) the guard
+        // allows the call instead of locking the Owner out.
+        assert!(check_owner_role(&None, "HPP, bahan baku, dan resep").is_ok());
+    }
+
+    #[test]
+    fn pos_catalog_commands_carry_no_owner_guard() {
+        // The M10 fix only works if `pos_list_products` and
+        // `pos_list_categories` never call `require_owner`. A Tauri
+        // command cannot be invoked in a unit test (it needs a
+        // `tauri::State`), so this test pins the wiring at the source
+        // level: the two command bodies must not mention the guard.
+        // The payload side is covered in kasir-core
+        // (`pos_list_has_no_hpp_cost_or_margin_fields`).
+        let source = include_str!("lib.rs");
+        for command in ["fn pos_list_products", "fn pos_list_categories"] {
+            let start = source.find(command).expect("pos command exists");
+            let body = &source[start..source[start..].find("\n}\n").expect("command ends") + start];
+            assert!(
+                !body.contains("require_owner"),
+                "{command} must not call require_owner, or a cashier cannot load the POS catalog"
+            );
+        }
+    }
 }
