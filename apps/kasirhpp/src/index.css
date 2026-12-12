@@ -2,6 +2,26 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Fonts are bundled locally (M8) — the app is fully offline, no
+   Google Fonts CDN (that was the last M6 offline gap). The files are
+   the latin subsets from Google Fonts, variable fonts covering
+   weights 400–700, in apps/kasirhpp/public/fonts/. */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans-latin.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2");
+}
+
 /* DESIGN.md §4.2 color tokens. Light values live in :root, dark values in
    .dark; utilities reference the variables so the theme toggle just flips
    one class on <html>. */
@@ -69,17 +89,67 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Laporan (M5): saat mencetak, hanya isi laporan yang tercetak —
-   navigasi bawah dan tombol aksi disembunyikan. PDF dihasilkan lewat
-   dialog print sistem (Simpan sebagai PDF); aplikasi tidak membuat
-   file PDF sendiri. */
-@media print {
-  nav,
-  .no-print {
-    display: none !important;
+/* KPI hero figure (DESIGN.md §4.3): 24px/32px, 700, tabular mono.
+   One class for every hero number — Dashboard KPIs, Laporan Laba
+   Bersih, POS grand total — so the size cannot drift per page. */
+.num-hero {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 700;
+}
+
+/* Safe area (M7): index.html already sets viewport-fit=cover, so the
+   WebView extends under the status bar and the home indicator. The
+   sticky header and the fixed bottom nav must reserve that space with
+   the real safe-area insets — never a fixed magic number, because the
+   inset differs per phone (notch, punch hole, gesture bar). On a phone
+   without insets the env() values are 0 and nothing changes. */
+.safe-area-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-area-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Bottom-sheet entrance (M9, Task A): the cart and every other sheet
+   slide up from the bottom while the backdrop fades in — the same
+   behaviour as the prototype. Before M9 the sheet appeared instantly
+   (no animation at all); that was the visible difference Arjuna
+   reported between the prototype cart and the APK cart. The animation
+   runs on mount via the shared Sheet component; prefers-reduced-motion
+   users get the sheet immediately, with no motion. */
+@keyframes sheet-slide-up {
+  from {
+    transform: translateY(100%);
   }
-  /* Judul laporan di dalam area cetak hanya muncul saat mencetak. */
-  .print-only {
-    display: block !important;
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes backdrop-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-sheet-in {
+  animation: sheet-slide-up 0.28s cubic-bezier(0.32, 0.72, 0.24, 1) both;
+}
+
+.animate-backdrop-in {
+  animation: backdrop-fade-in 0.2s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sheet-in,
+  .animate-backdrop-in {
+    animation: none;
   }
 }

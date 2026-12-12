@@ -1,19 +1,44 @@
+// App shell (M7). Phases: loading -> needs-onboarding -> login -> main.
+// The login gate is new in M7: after onboarding, every launch asks who
+// is using the device (Owner or an active Cashier) and checks the PIN
+// before any tab is shown. The session lives only in memory — closing
+// the app means logging in again. Owner gets 5 tabs (Dashboard first,
+// POS raised in the center, Laporan inside Pengaturan); Cashier gets POS
+// + Shift & Printer (DESIGN.md §4.5). The header reserves the real top
+// safe-area inset so it never sits under the phone status bar (M7 fix 1).
 import { useEffect, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import BottomNav from "./components/BottomNav";
+import DashboardPage from "./pages/DashboardPage";
+import LoginPage from "./pages/LoginPage";
 import Onboarding from "./pages/Onboarding";
 import PosPage from "./pages/PosPage";
 import ProductsPage from "./pages/ProductsPage";
 import PurchasesPage from "./pages/PurchasesPage";
-import ReportsPage from "./pages/ReportsPage";
-import SettingsPage from "./pages/SettingsPage";
+import SettingsPage, { type MenuId } from "./pages/SettingsPage";
+import ShiftPage from "./pages/ShiftPage";
 import { onboardingGetStatus } from "./lib/ipc";
 import type { SessionContext } from "../../../packages/shared/src/index";
 
-export type TabId = "pos" | "products" | "purchases" | "reports" | "settings";
+export type TabId =
+  | "dashboard"
+  | "products"
+  | "pos"
+  | "purchases"
+  | "settings"
+  | "shift";
 
 type Theme = "light" | "dark";
-type AppPhase = "loading" | "needs-onboarding" | "ready" | "error";
+type AppPhase = "loading" | "needs-onboarding" | "login" | "ready" | "error";
+
+const TAB_TITLES: Record<TabId, string> = {
+  dashboard: "Dashboard",
+  products: "Produk & HPP",
+  pos: "Kasir (POS)",
+  purchases: "Belanja & Biaya",
+  settings: "Pengaturan",
+  shift: "Shift & Printer",
+};
 
 function initialTheme(): Theme {
   const saved = window.localStorage.getItem("kasirhpp-theme");
@@ -26,7 +51,11 @@ export default function App() {
   const [phase, setPhase] = useState<AppPhase>("loading");
   const [storeName, setStoreName] = useState<string | null>(null);
   const [session, setSession] = useState<SessionContext | null>(null);
-  const [activeTab, setActiveTab] = useState<TabId>("pos");
+  const [loginAt, setLoginAt] = useState<Date | null>(null);
+  const [activeTab, setActiveTab] = useState<TabId>("dashboard");
+  // Which Settings menu detail is open (M8); null shows the menu list.
+  // Owned here so the Dashboard can deep-link to Pengaturan > Laporan.
+  const [settingsMenu, setSettingsMenu] = useState<MenuId | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -40,7 +69,7 @@ export default function App() {
       .then((status) => {
         if (cancelled) return;
         setStoreName(status.storeName);
-        setPhase(status.onboardingCompleted ? "ready" : "needs-onboarding");
+        setPhase(status.onboardingCompleted ? "login" : "needs-onboarding");
       })
       .catch((e: unknown) => {
         if (cancelled) return;
@@ -52,10 +81,52 @@ export default function App() {
     };
   }, []);
 
+  // After onboarding the wizard only hands back the session — the store
+  // name comes from a fresh status read, not from the owner's name (the
+  // M6 shell showed the owner name as the store name in the header).
   function handleOnboardingDone(newSession: SessionContext): void {
     setSession(newSession);
-    setStoreName(newSession.fullName);
+    setLoginAt(new Date());
+    setActiveTab(newSession.role === "OWNER" ? "dashboard" : "pos");
+    onboardingGetStatus()
+      .then((status) => setStoreName(status.storeName))
+      .catch(() => undefined);
     setPhase("ready");
+  }
+
+  function handleLoggedIn(newSession: SessionContext): void {
+    setSession(newSession);
+    setLoginAt(new Date());
+    setActiveTab(newSession.role === "OWNER" ? "dashboard" : "pos");
+    setPhase("ready");
+  }
+
+  function handleLogout(): void {
+    setSession(null);
+    setLoginAt(null);
+    setPhase("login");
+  }
+
+  function handleSessionChange(next: SessionContext | null): void {
+    setSession(next);
+    if (next === null) {
+      setLoginAt(null);
+      setPhase("login");
+    }
+  }
+
+  // Tab switches from the bottom nav always reset the Settings menu to
+  // its list; deep links set the menu explicitly instead.
+  function handleTabChange(tab: TabId): void {
+    setActiveTab(tab);
+    if (tab === "settings") setSettingsMenu(null);
+  }
+
+  // Dashboard "Lihat Laporan" (M8): Laporan is no longer a tab, it
+  // lives in Pengaturan — open Pengaturan straight into its detail view.
+  function handleOpenReports(): void {
+    setActiveTab("settings");
+    setSettingsMenu("laporan");
   }
 
   if (phase === "loading") {
@@ -96,23 +167,31 @@ export default function App() {
     return <Onboarding onDone={handleOnboardingDone} />;
   }
 
+  if (phase === "login") {
+    return <LoginPage storeName={storeName} onLoggedIn={handleLoggedIn} />;
+  }
+
+  const isOwner = session?.role === "OWNER";
+  const roleLabel = isOwner ? "Pemilik" : "Kasir";
+
   return (
     <div className="min-h-full bg-bg-primary">
-      <header className="sticky top-0 z-30 border-b border-border-subtle bg-bg-surface">
+      <header className="safe-area-top sticky top-0 z-30 border-b border-border-subtle bg-bg-surface">
         <div className="mx-auto flex h-14 w-full max-w-[480px] items-center justify-between px-4">
           <div className="min-w-0">
             <p className="truncate text-[15px] font-bold leading-5">
               {storeName ?? "KasirHPP"}
             </p>
-            <p className="text-xs leading-4 text-text-secondary">
-              {session !== null ? session.fullName : "Pemilik"}
+            <p className="truncate text-xs leading-4 text-text-secondary">
+              {session !== null ? `${session.fullName} · ${roleLabel}` : roleLabel} ·{" "}
+              {TAB_TITLES[activeTab]}
             </p>
           </div>
           <button
             type="button"
             onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
             aria-label={theme === "light" ? "Aktifkan mode gelap" : "Aktifkan mode terang"}
-            className="flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
+            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-border-subtle bg-bg-surface"
           >
             {theme === "light" ? (
               <Moon className="h-5 w-5" strokeWidth={1.75} aria-hidden />
@@ -123,17 +202,39 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-[480px] pb-20">
-        {activeTab === "pos" && <PosPage />}
-        {activeTab === "products" && <ProductsPage />}
-        {activeTab === "purchases" && <PurchasesPage />}
-        {activeTab === "reports" && <ReportsPage />}
-        {activeTab === "settings" && (
-          <SettingsPage session={session} onSessionChange={setSession} />
+      <main className="mx-auto w-full max-w-[480px] pb-24">
+        {isOwner ? (
+          <>
+            {activeTab === "dashboard" && (
+              <DashboardPage onNavigate={handleTabChange} onOpenReports={handleOpenReports} />
+            )}
+            {activeTab === "products" && <ProductsPage />}
+            {activeTab === "pos" && <PosPage showManageHint isOwner />}
+            {activeTab === "purchases" && <PurchasesPage />}
+            {activeTab === "settings" && (
+              <SettingsPage
+                session={session}
+                onSessionChange={handleSessionChange}
+                activeMenu={settingsMenu}
+                onMenuChange={setSettingsMenu}
+              />
+            )}
+          </>
+        ) : (
+          <>
+            {activeTab === "pos" && <PosPage />}
+            {activeTab === "shift" && session && (
+              <ShiftPage session={session} loginAt={loginAt} onLogout={handleLogout} />
+            )}
+          </>
         )}
       </main>
 
-      <BottomNav activeTab={activeTab} onTabChange={setActiveTab} />
+      <BottomNav
+        activeTab={activeTab}
+        onTabChange={handleTabChange}
+        role={isOwner ? "OWNER" : "CASHIER"}
+      />
     </div>
   );
 }
