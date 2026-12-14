@@ -407,7 +407,7 @@ fn license_file_path(state: &AppState) -> PathBuf {
 fn load_stored_license(path: &PathBuf) -> Option<StoredLicense> {
     let text = std::fs::read_to_string(path).ok()?;
     let stored: StoredLicense = serde_json::from_str(&text).ok()?;
-    match license::verify_license_test(&stored.key) {
+    match license::verify_license_embedded(&stored.key) {
         Ok(payload) if payload.license_id == stored.payload.license_id => {
             Some(StoredLicense { key: stored.key, payload, activated_at: stored.activated_at })
         }
@@ -760,7 +760,7 @@ fn license_activate_key(
 ) -> IpcResult<LicenseStatus> {
     require_owner(&state, "Aktivasi lisensi")?;
     let key = req.license_key.trim().to_string();
-    let payload = license::verify_license_test(&key).map_err(core_error)?;
+    let payload = license::verify_license_embedded(&key).map_err(core_error)?;
     let conn = lock_db(&state)?;
     let activated_at = now_iso(&conn)?;
     let stored = StoredLicense { key, payload, activated_at: activated_at.clone() };
