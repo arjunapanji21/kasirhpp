@@ -10,19 +10,21 @@
 // custom backup password or, for the Standard 1-Tap Portable Backup, the
 // built-in portable recovery seed below.
 //
-// PORTABLE RECOVERY SEED — READ BEFORE SHIPPING:
-// `PORTABLE_RECOVERY_SEED` is a PLACEHOLDER. The docs describe the portable
-// mode as "an app-derived recovery key for seamless 1-tap restore across
-// devices" (DATABASE.md §4.1, `com.kasirhpp.portable_backup_key`), but no
-// production value is supplied anywhere in docs v1.0.0. This placeholder
-// makes portable backups work end-to-end in this build, and it means a
-// portable backup is only as secret as this string: anyone who reads it
-// out of this file can decrypt any portable backup. Password-protected
-// backups are NOT affected — their key comes only from the owner's
-// password, which is never stored. Before release the vendor MUST replace
-// this placeholder with the real portable recovery secret (and the UI
-// must keep warning that portable backups carry no password). The
-// Settings screen labels portable exports accordingly.
+// PORTABLE RECOVERY SEED (production value embedded 2026-12-14):
+// The portable mode is "an app-derived recovery key for seamless 1-tap
+// restore across devices" (DATABASE.md §4.1,
+// `com.kasirhpp.portable_backup_key`). The seed below is the vendor's
+// production value, replacing the development placeholder. By design it
+// lives inside the app, so a portable backup is only as secret as this
+// string: anyone who extracts it from the app (or reads this source) can
+// decrypt any portable backup. That is the documented trade-off of
+// passwordless 1-tap restore; the Settings screen labels portable
+// exports accordingly and the UI must keep warning that portable backups
+// carry no password. Password-protected backups are NOT affected — their
+// key comes only from the owner's password, which is never stored.
+// Portable backups written by pre-release placeholder builds do not
+// restore under this seed (no merchant build ever shipped the
+// placeholder).
 //
 // Restore safety (DATABASE.md §4.2): the archive is decrypted and its
 // manifest SHA-256 + schema version verified BEFORE the live database is
@@ -53,10 +55,9 @@ pub const APP_VERSION: &str = "1.0.0";
 /// FR-BAK-03: remind when no manual export has occurred in 7 days.
 pub const BACKUP_REMINDER_DAYS: i64 = 7;
 
-/// Placeholder portable recovery seed (see the warning at the top of this
-/// file). Must be replaced with the vendor's real portable recovery
-/// secret before release.
-pub const PORTABLE_RECOVERY_SEED: &str = "khpp-portable-recovery-v1-PLACEHOLDER";
+/// Production portable recovery seed (see the note at the top of this
+/// file for the security trade-off of passwordless portable backups).
+pub const PORTABLE_RECOVERY_SEED: &str = "khpp-portable-recovery-v1-32202c9f3ee0ad2432a9534f20090ed8463f809cbb96d2e0";
 
 /// The 17 tables of the v1.0.0 schema, in creation order (DATABASE.md §3.1).
 pub const BACKUP_TABLES: [&str; 17] = [
