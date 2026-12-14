@@ -134,6 +134,25 @@ Perintah Arjuna 2026-12-11 23:28 WIB: perbaiki bug laten yang ditemukan di M9 �
 - `cargo test` (kasir-core): **102 passed, 0 failed** (100 dari M9 + 2 baru). `cargo test --lib` (src-tauri): **4 passed, 0 failed** (semua baru). `cargo check` (src-tauri): passes, **0 warnings**. `npm run build` (`tsc` + Vite): passes (dist JS 421,18 kB, CSS 19,70 kB — naik tipis dari M9). `dist/` terverifikasi nol referensi `fonts.googleapis.com`/`gstatic`.
 - NOT verified on this machine: aplikasi tidak pernah dijalankan live di sini — alur login kasir → katalog POS end-to-end belum diuji di aplikasi berjalan (hanya unit test + `cargo check` + build); tampilan katalog kasir di HP nyata masih menunggu screenshot Arjuna. Build APK menunggu perintah Arjuna — tidak ada push, tidak ada build Android di M10.
 
+## CI — Android APK run #51 (2026-12-12) — FAILED
+
+Commit ff4a097 ("M7-M10 + signed release build"), run https://github.com/arjunapanji21/kasirhpp/actions/runs/49029235466 — selesai 21:44 UTC, 8m 33s, conclusion **failure**.
+- Langkah gagal: **"Decode release keystore"** (step 14): `base64: error: invalid input`, exit code 1 — isi secret `ANDROID_KEYSTORE_BASE64` bukan base64 valid, file keystore tidak terbentuk.
+- **"Build release APK"** dan **"Upload release APK"**: skipped. Tidak ada `kasirhpp-release-apk`.
+- Yang lolos: Rust Core tests, Build frontend, Build debug APK, Upload debug APK. Satu-satunya artefak: **kasirhpp-debug-apk, 145 MB** (sha256:15852aa5d4666d7ab06704695661df6ebc00882976bb76b1f268b90cb6029910).
+- Perbaikan: secret `ANDROID_KEYSTORE_BASE64` dipasang ulang dengan browser menyalin base64 persis dari file (tanpa ketik ulang). Per 2026-12-14 nilai yang benar sudah terisi di form GitHub, berhenti di dialog "Confirm access" menunggu kode verifikasi email Arjuna; setelah tersimpan, build signed di-re-run.
+- APK debug belum teruji di HP — Arjuna masih harus instal dan tes sendiri.
+
+## M11 — Kunci produksi + siap rilis (2026-12-14)
+
+Keputusan Arjuna 2026-12-14: opsi B, sekalian siap rilis sebelum APK signed pertama dibagikan.
+
+- Keypair lisensi produksi Ed25519 dibuat 2026-12-14. Public key `a32fdb6aa9a9a3d0d5850f9f043f39ce82b61e6ebfc8d91de09b21f38c587c75` ter-embed di `crates/kasir-core/src/license.rs` sebagai `PRODUCTION_PUBLIC_KEY`; aplikasi memverifikasi lewat `verify_license_embedded`. Private key disimpan offline, backup-nya diserahkan ke Arjuna terpisah (seperti backup keystore), tidak pernah di-commit. Kunci test lama kini hanya ada di fixture `#[cfg(test)]` dan lisensi hasil kunci test ditolak build rilis — dijaga test baru `test_license_rejected_by_embedded_production_key`.
+- Signer lisensi offline `sign-license.py` (pure Python, tanpa dependensi) ikut di bundle backup private key. Terverifikasi tiga lapis: vektor RFC 8032, verifikasi signature oleh openssl, dan lisensi hasil signer diterima `verify_license_embedded` di Rust (test sementara, sudah dihapus — tidak ada lisensi produksi valid yang tertinggal di source).
+- Seed recovery backup portabel produksi ter-embed di `crates/kasir-core/src/backup.rs` menggantikan placeholder. Backup portabel dari build placeholder lama tidak bisa di-restore dengan seed baru (belum ada merchant yang memakainya). Backup berpassword tidak terpengaruh.
+- Verifikasi: `cargo test` kasir-core 103 lolos, `cargo check` src-tauri bersih.
+- Menunggu kode verifikasi email GitHub dari Arjuna untuk menyimpan secret `ANDROID_KEYSTORE_BASE64`, lalu upload 4 file berubah (`license.rs`, `backup.rs`, `crates/kasir-core/src/lib.rs`, `apps/kasirhpp/src-tauri/src/lib.rs`) via browser, hapus repo privat sementara, dan build signed jalan.
+
 ## Toolchain check (2026-12-10, this machine)
 
 - Node v24.22.1, npm 10.9.4, bun 1.4.4 — present.
