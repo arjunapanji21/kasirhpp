@@ -8,17 +8,15 @@
 // with the production private key kept strictly offline; Rust Core
 // verifies against the embedded public key and never touches the network.
 //
-// TEST KEY — READ BEFORE SHIPPING:
-// `TEST_PUBLIC_KEY` below is a TEST keypair generated for development
-// (public key dd23c1658b049bd0eacdea52b475339f913b374556aebf6411f007258b86e596).
-// It is NOT a production key. The matching test private key lives only in
-// the #[cfg(test)] fixtures of this file so tests can mint valid licenses.
-// Before release the vendor MUST generate a production keypair offline,
-// replace TEST_PUBLIC_KEY with the production public key, and sign real
-// licenses with the production private key (never shipped, never committed).
-// Until that happens, anyone who reads the test private key out of this
-// file can forge a license that this build accepts as Pro — that is
-// expected for a test build and must not ship to merchants.
+// PRODUCTION KEY (embedded 2026-12-14):
+// `PRODUCTION_PUBLIC_KEY` below is the vendor's production Ed25519 public
+// key (a32fdb6aa9a9a3d0d5850f9f043f39ce82b61e6ebfc8d91de09b21f38c587c75).
+// The matching private key is kept strictly offline by the vendor and is
+// never shipped or committed; real licenses are signed with it offline.
+// The #[cfg(test)] fixtures still hold a separate TEST keypair so tests
+// can mint fixtures — licenses signed with that test key are REJECTED by
+// `verify_license_embedded`, i.e. by every shipped build (guarded by the
+// `test_license_rejected_by_embedded_production_key` test).
 
 use ed25519_dalek::{Signer, Verifier};
 use serde::{Deserialize, Serialize};
@@ -29,13 +27,12 @@ use crate::CoreError;
 /// single Owner (MAX_STAFF_FREE in the Tauri shell).
 pub const MAX_CASHIERS_PRO: i64 = 10;
 
-/// Embedded verification key for this build: the TEST public key (see the
-/// warning at the top of this file). Replace with the production public
-/// key before release.
-pub const TEST_PUBLIC_KEY: [u8; 32] = [
-    0xdd, 0x23, 0xc1, 0x65, 0x8b, 0x04, 0x9b, 0xd0, 0xea, 0xcd, 0xea, 0x52,
-    0xb4, 0x75, 0x33, 0x9f, 0x91, 0x3b, 0x37, 0x45, 0x56, 0xae, 0xbf, 0x64,
-    0x11, 0xf0, 0x07, 0x25, 0x8b, 0x86, 0xe5, 0x96,
+/// Embedded verification key for this build: the production public key
+/// (see the note at the top of this file).
+pub const PRODUCTION_PUBLIC_KEY: [u8; 32] = [
+    0xa3, 0x2f, 0xdb, 0x6a, 0xa9, 0xa9, 0xa3, 0xd0, 0xd5, 0x85, 0x0f, 0x9f,
+    0x04, 0x3f, 0x39, 0xce, 0x82, 0xb6, 0x1e, 0x6e, 0xbf, 0xc8, 0xd9, 0x1d,
+    0xe0, 0x9b, 0x21, 0xf3, 0x8c, 0x58, 0x7c, 0x75,
 ];
 
 /// Verified license payload (DESIGN.md §5.1). `tier` is always "PRO" for
@@ -153,11 +150,11 @@ pub fn verify_license(key: &str, public_key: &[u8; 32]) -> Result<LicensePayload
     Ok(payload)
 }
 
-/// Verify against the embedded test key (see the warning at the top of
-/// this file). This is what the app uses until the production public key
-/// is embedded at release time.
-pub fn verify_license_test(key: &str) -> Result<LicensePayload, CoreError> {
-    verify_license(key, &TEST_PUBLIC_KEY)
+/// Verify against the embedded production key (see the note at the top of
+/// this file). This is what the app uses for activation and for loading a
+/// stored license at startup.
+pub fn verify_license_embedded(key: &str) -> Result<LicensePayload, CoreError> {
+    verify_license(key, &PRODUCTION_PUBLIC_KEY)
 }
 
 fn validate_payload(payload: &LicensePayload) -> Result<(), CoreError> {
@@ -202,6 +199,15 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use rand::RngCore;
 
+    /// Test-only public key matching TEST_PRIVATE_SEED below. Licenses
+    /// signed with the test keypair verify only against this key — never
+    /// against the embedded production key.
+    const TEST_PUBLIC_KEY: [u8; 32] = [
+        0xdd, 0x23, 0xc1, 0x65, 0x8b, 0x04, 0x9b, 0xd0, 0xea, 0xcd, 0xea, 0x52,
+        0xb4, 0x75, 0x33, 0x9f, 0x91, 0x3b, 0x37, 0x45, 0x56, 0xae, 0xbf, 0x64,
+        0x11, 0xf0, 0x07, 0x25, 0x8b, 0x86, 0xe5, 0x96,
+    ];
+
     /// Test-only private key matching TEST_PUBLIC_KEY above. Present only
     /// in test fixtures; never used by production code. See the warning
     /// at the top of this file.
@@ -226,9 +232,9 @@ mod tests {
     }
 
     #[test]
-    fn test_keypair_matches_embedded_public_key() {
+    fn test_keypair_matches_test_public_key() {
         // Guards the fixture: the test private key really is the pair of
-        // the embedded TEST_PUBLIC_KEY. If this fails, the fixtures drifted.
+        // TEST_PUBLIC_KEY. If this fails, the fixtures drifted.
         assert_eq!(
             test_signing_key().verifying_key().to_bytes(),
             TEST_PUBLIC_KEY
@@ -256,7 +262,7 @@ mod tests {
     fn valid_test_license_verifies() {
         let key = mint_license_key(&test_payload(), &test_signing_key());
         assert!(key.starts_with("KHPP-PRO-"));
-        let verified = verify_license_test(&key).expect("test license verifies");
+        let verified = verify_license(&key, &TEST_PUBLIC_KEY).expect("test license verifies");
         assert_eq!(verified, test_payload());
     }
 
@@ -271,7 +277,7 @@ mod tests {
         chars[idx] = if chars[idx] == 'A' { 'B' } else { 'A' };
         tampered = chars.into_iter().collect();
         let tampered = format!("{tampered}.{tail}");
-        assert!(verify_license_test(&tampered).is_err());
+        assert!(verify_license(&tampered, &TEST_PUBLIC_KEY).is_err());
     }
 
     #[test]
@@ -281,7 +287,7 @@ mod tests {
         let mut sig: Vec<char> = tail.chars().collect();
         sig[0] = if sig[0] == 'A' { 'B' } else { 'A' };
         let tampered = format!("{head}.{}", sig.into_iter().collect::<String>());
-        assert!(verify_license_test(&tampered).is_err());
+        assert!(verify_license(&tampered, &TEST_PUBLIC_KEY).is_err());
     }
 
     #[test]
@@ -290,7 +296,7 @@ mod tests {
         rand::rngs::OsRng.fill_bytes(&mut seed);
         let other = SigningKey::from_bytes(&seed);
         let key = mint_license_key(&test_payload(), &other);
-        assert!(verify_license_test(&key).is_err());
+        assert!(verify_license(&key, &TEST_PUBLIC_KEY).is_err());
         // But it verifies against its own key.
         assert!(verify_license(&key, &other.verifying_key().to_bytes()).is_ok());
     }
@@ -306,7 +312,7 @@ mod tests {
             "KHPP-FREE-abc.def",
             "KHPP-PRO-!!!.def",
         ] {
-            assert!(verify_license_test(bad).is_err(), "{bad:?} must be rejected");
+            assert!(verify_license(bad, &TEST_PUBLIC_KEY).is_err(), "{bad:?} must be rejected");
         }
     }
 
@@ -317,7 +323,17 @@ mod tests {
             ..test_payload()
         };
         let key = mint_license_key(&payload, &test_signing_key());
-        assert!(verify_license_test(&key).is_err());
+        assert!(verify_license(&key, &TEST_PUBLIC_KEY).is_err());
+    }
+
+    #[test]
+    fn test_license_rejected_by_embedded_production_key() {
+        // The shipped app verifies against PRODUCTION_PUBLIC_KEY only, so a
+        // license forged with the test keypair from these fixtures must be
+        // rejected. This is the guard that keeps the test key harmless.
+        let key = mint_license_key(&test_payload(), &test_signing_key());
+        assert!(verify_license(&key, &TEST_PUBLIC_KEY).is_ok());
+        assert!(verify_license_embedded(&key).is_err());
     }
 
     #[test]
@@ -327,6 +343,6 @@ mod tests {
             ..test_payload()
         };
         let key = mint_license_key(&payload, &test_signing_key());
-        assert!(verify_license_test(&key).is_err());
+        assert!(verify_license(&key, &TEST_PUBLIC_KEY).is_err());
     }
 }
