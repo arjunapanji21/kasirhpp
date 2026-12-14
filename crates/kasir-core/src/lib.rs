@@ -26,7 +26,7 @@ pub use backup::{
 };
 pub use license::{
     base64url_decode, base64url_encode, mint_license_key, parse_license_key, verify_license,
-    verify_license_test, LicensePayload, MAX_CASHIERS_PRO, TEST_PUBLIC_KEY,
+    verify_license_embedded, LicensePayload, MAX_CASHIERS_PRO, PRODUCTION_PUBLIC_KEY,
 };
 pub use catalog::{
     get_product_with_hpp, list_categories, list_materials, list_products_for_pos,
