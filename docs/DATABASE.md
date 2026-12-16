@@ -151,6 +151,9 @@ CREATE TABLE IF NOT EXISTS raw_materials (
     stock_base_qty REAL NOT NULL DEFAULT 0.0,
     min_stock_base_qty REAL NOT NULL DEFAULT 0.0 CHECK (min_stock_base_qty >= 0),
     current_unit_cost INTEGER NOT NULL DEFAULT 0 CHECK (current_unit_cost >= 0),
+    -- M12 (migration 004): harga beli per 1 purchase unit, the material
+    -- cost basis. current_unit_cost is a derived cache only.
+    purchase_price INTEGER NOT NULL DEFAULT 0 CHECK (purchase_price >= 0),
     is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
