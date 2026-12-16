@@ -17,6 +17,12 @@ official docs' single `password` key would not work here).
 
 Every anchor must match exactly once; any miss exits non-zero so a
 template change fails CI loudly instead of shipping unsigned again.
+
+Run #55 (2026-12-16) failed compiling the patched script: inside the
+android {} receiver scope, `java` resolves to Gradle's
+JavaPluginExtension, so `java.util.Properties()` /
+`java.io.FileInputStream(...)` are unresolved references. The fix is
+top-of-file imports plus unqualified names (as in the official docs).
 """
 import re
 import sys
@@ -25,9 +31,9 @@ from pathlib import Path
 SIGNING_BLOCK = """    signingConfigs {
         create("release") {
             val keystorePropertiesFile = rootProject.file("keystore.properties")
-            val keystoreProperties = java.util.Properties()
+            val keystoreProperties = Properties()
             if (keystorePropertiesFile.exists()) {
-                keystoreProperties.load(java.io.FileInputStream(keystorePropertiesFile))
+                keystoreProperties.load(FileInputStream(keystorePropertiesFile))
             }
             keyAlias = keystoreProperties["keyAlias"] as String
             keyPassword = keystoreProperties["keyPassword"] as String
@@ -49,6 +55,21 @@ def main():
         fail("usage: patch-android-signing.py <path-to-build.gradle.kts>")
     path = Path(sys.argv[1])
     text = path.read_text()
+
+    # 0. Imports for Properties/FileInputStream. Inside android {} the
+    # name `java` is Gradle's JavaPluginExtension, so fully-qualified
+    # java.util/java.io references do not compile (run #55). Normalize
+    # any pre-existing qualified uses, then ensure top-of-file imports.
+    text = text.replace("java.util.Properties(", "Properties(")
+    text = text.replace("java.io.FileInputStream(", "FileInputStream(")
+    imports = ""
+    if "import java.io.FileInputStream" not in text:
+        imports += "import java.io.FileInputStream\n"
+    if "import java.util.Properties" not in text:
+        imports += "import java.util.Properties\n"
+    if imports:
+        text = imports + "\n" + text
+        print("added Properties/FileInputStream imports")
 
     # 1. signingConfigs block before buildTypes (skip if already wired).
     if "signingConfigs" in text:
