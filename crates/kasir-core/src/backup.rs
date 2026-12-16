@@ -667,7 +667,7 @@ mod tests {
                 base_unit_label: "lembar".to_string(),
                 conversion_factor: 1.0,
                 min_stock_base_qty: 0.0,
-                current_unit_cost: 1500,
+                purchase_price: 15_000,
             },
         )
         .expect("material");

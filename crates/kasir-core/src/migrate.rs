@@ -43,6 +43,20 @@ pub fn run_migrations(conn: &mut rusqlite::Connection) -> Result<i64, CoreError>
     if has_photo_column == 0 {
         conn.execute_batch(include_str!("../../../migrations/003_product_photos.sql"))?;
     }
+    // 004 (M12, material purchase price) follows the same additive
+    // pattern: applied only when the column is missing, backfills
+    // purchase_price from the old per-base-unit cost, user_version
+    // stays 1 so old backups keep restoring.
+    let has_purchase_price_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('raw_materials') WHERE name = 'purchase_price'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_purchase_price_column == 0 {
+        conn.execute_batch(include_str!(
+            "../../../migrations/004_material_purchase_price.sql"
+        ))?;
+    }
     let version = user_version(conn)?;
     if version != 1 {
         return Err(CoreError::Migration(format!(
@@ -116,5 +130,37 @@ mod tests {
         // Second run must not fail (ALTER TABLE ADD COLUMN would).
         assert_eq!(run_migrations(&mut conn).expect("run migrations again"), 1);
         assert_eq!(user_version(&conn).expect("user version"), 1);
+    }
+
+    #[test]
+    fn migration_004_purchase_price_backfills_from_unit_cost() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kasirhpp.db");
+        let mut conn = open_database(&path).expect("open database");
+        assert_eq!(run_migrations(&mut conn).expect("run migrations"), 1);
+        // Simulate a pre-M12 database (old backup restore): drop the
+        // column, seed a material priced the old way (Rp 1.500/lembar,
+        // 10 lembar/Pack), then migrate again.
+        conn.execute_batch("ALTER TABLE raw_materials DROP COLUMN purchase_price")
+            .expect("drop purchase_price");
+        conn.execute(
+            "INSERT INTO raw_materials (id, sku, name, purchase_unit_label, base_unit_label, \
+             conversion_factor, current_unit_cost) \
+             VALUES ('m1', 'BR-001', 'Roti', 'Pack', 'lembar', 10, 1500)",
+            [],
+        )
+        .expect("seed old-style material");
+        assert_eq!(run_migrations(&mut conn).expect("migrate again"), 1);
+        let purchase_price: i64 = conn
+            .query_row(
+                "SELECT purchase_price FROM raw_materials WHERE id = 'm1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read backfilled purchase_price");
+        // 1.500/lembar x 10 lembar/Pack = Rp 15.000/Pack: HPP unchanged.
+        assert_eq!(purchase_price, 15_000);
+        // Idempotent: a further run changes nothing.
+        assert_eq!(run_migrations(&mut conn).expect("migrate third time"), 1);
     }
 }

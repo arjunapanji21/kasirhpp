@@ -3,13 +3,14 @@
 // product_recipes, store_settings.
 //
 // Money is i64 whole Rupiah everywhere. Physical quantities are f64 in
-// standardised base units (gram, ml, pcs). Product HPP is always computed
-// live from each ingredient's current_unit_cost, so a price change flows
+// standardised base units (gram, ml, pcs). A material's price is its
+// harga beli per purchase unit (purchase_price, M12); product HPP is
+// always computed live from it, so a price change flows
 // into every affected product; the cached_material_hpp / cached_total_hpp
 // columns are refreshed by the same recalculation and are what POS
 // snapshots freeze at sale time (M4).
 
-use crate::hpp::{gross_profit, is_low_margin, margin_pct, true_unit_hpp};
+use crate::hpp::{derived_unit_cost, gross_profit, is_low_margin, margin_pct, recipe_line_cost, true_unit_hpp};
 use crate::CoreError;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,8 @@ pub struct RawMaterial {
     pub conversion_factor: f64,
     pub stock_base_qty: f64,
     pub min_stock_base_qty: f64,
-    pub current_unit_cost: i64,
+    /// Harga beli: Rupiah per 1 purchase unit (M12 cost basis).
+    pub purchase_price: i64,
     pub is_active: bool,
 }
 
@@ -39,7 +41,8 @@ pub struct RawMaterialInput {
     pub base_unit_label: String,
     pub conversion_factor: f64,
     pub min_stock_base_qty: f64,
-    pub current_unit_cost: i64,
+    /// Harga beli: Rupiah per 1 purchase unit.
+    pub purchase_price: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +60,10 @@ pub struct RecipeLine {
     pub material_sku: String,
     pub base_unit_label: String,
     pub usage_base_qty: f64,
-    pub unit_cost: i64,
+    pub purchase_unit_label: String,
+    /// Harga beli per purchase unit; line cost divides by the factor.
+    pub purchase_price: i64,
+    pub conversion_factor: f64,
     pub line_cost: i64,
 }
 
@@ -150,7 +156,7 @@ pub fn low_margin_threshold(conn: &Connection) -> Result<i64, CoreError> {
 fn read_material(conn: &Connection, material_id: &str) -> Result<RawMaterial, CoreError> {
     conn.query_row(
         "SELECT id, sku, name, purchase_unit_label, base_unit_label, conversion_factor, \
-         stock_base_qty, min_stock_base_qty, current_unit_cost, is_active \
+         stock_base_qty, min_stock_base_qty, purchase_price, is_active \
          FROM raw_materials WHERE id = ?1",
         params![material_id],
         |row| {
@@ -163,7 +169,7 @@ fn read_material(conn: &Connection, material_id: &str) -> Result<RawMaterial, Co
                 conversion_factor: row.get(5)?,
                 stock_base_qty: row.get(6)?,
                 min_stock_base_qty: row.get(7)?,
-                current_unit_cost: row.get(8)?,
+                purchase_price: row.get(8)?,
                 is_active: row.get::<_, i64>(9)? == 1,
             })
         },
@@ -175,7 +181,7 @@ fn read_material(conn: &Connection, material_id: &str) -> Result<RawMaterial, Co
 pub fn list_materials(conn: &Connection) -> Result<Vec<RawMaterial>, CoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, sku, name, purchase_unit_label, base_unit_label, conversion_factor, \
-         stock_base_qty, min_stock_base_qty, current_unit_cost, is_active \
+         stock_base_qty, min_stock_base_qty, purchase_price, is_active \
          FROM raw_materials WHERE is_active = 1 ORDER BY name COLLATE NOCASE",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -188,7 +194,7 @@ pub fn list_materials(conn: &Connection) -> Result<Vec<RawMaterial>, CoreError> 
             conversion_factor: row.get(5)?,
             stock_base_qty: row.get(6)?,
             min_stock_base_qty: row.get(7)?,
-            current_unit_cost: row.get(8)?,
+            purchase_price: row.get(8)?,
             is_active: row.get::<_, i64>(9)? == 1,
         })
     })?;
@@ -218,8 +224,8 @@ fn validate_material_input(input: &RawMaterialInput) -> Result<(), CoreError> {
     if !input.min_stock_base_qty.is_finite() || input.min_stock_base_qty < 0.0 {
         return Err(invalid("Batas minimum stok tidak boleh negatif."));
     }
-    if input.current_unit_cost < 0 {
-        return Err(invalid("Harga satuan bahan tidak boleh negatif."));
+    if input.purchase_price < 0 {
+        return Err(invalid("Harga beli bahan tidak boleh negatif."));
     }
     Ok(())
 }
@@ -243,8 +249,8 @@ pub fn upsert_material(
             tx.execute(
                 "UPDATE raw_materials SET sku = ?1, name = ?2, purchase_unit_label = ?3, \
                  base_unit_label = ?4, conversion_factor = ?5, min_stock_base_qty = ?6, \
-                 current_unit_cost = ?7, \
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?8",
+                 purchase_price = ?7, current_unit_cost = ?8, \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?9",
                 params![
                     input.sku.trim(),
                     input.name.trim(),
@@ -252,7 +258,8 @@ pub fn upsert_material(
                     input.base_unit_label.trim(),
                     input.conversion_factor,
                     input.min_stock_base_qty,
-                    input.current_unit_cost,
+                    input.purchase_price,
+                    derived_unit_cost(input.purchase_price, input.conversion_factor),
                     id,
                 ],
             )
@@ -269,8 +276,9 @@ pub fn upsert_material(
             let id = uuid::Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO raw_materials (id, sku, name, purchase_unit_label, base_unit_label, \
-                 conversion_factor, stock_base_qty, min_stock_base_qty, current_unit_cost, is_active) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, 1)",
+                 conversion_factor, stock_base_qty, min_stock_base_qty, purchase_price, \
+                 current_unit_cost, is_active) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, 1)",
                 params![
                     id,
                     input.sku.trim(),
@@ -279,7 +287,8 @@ pub fn upsert_material(
                     input.base_unit_label.trim(),
                     input.conversion_factor,
                     input.min_stock_base_qty,
-                    input.current_unit_cost,
+                    input.purchase_price,
+                    derived_unit_cost(input.purchase_price, input.conversion_factor),
                 ],
             )
             .map_err(|e| {
@@ -292,7 +301,7 @@ pub fn upsert_material(
             id
         }
     };
-    // A direct edit of the unit cost is a price change like a purchase is:
+    // A direct edit of the purchase price is a price change like a purchase is:
     // every product using this material gets its cached HPP refreshed in
     // the same transaction, so the cached value never lags the live one.
     recalculate_products_for_materials(&tx, &[material_id.clone()])?;
@@ -314,7 +323,7 @@ pub fn list_categories(conn: &Connection) -> Result<Vec<ProductCategory>, CoreEr
     Ok(categories)
 }
 
-// Live HPP for one product, computed from the current unit cost of every
+// Live HPP for one product, computed from the harga beli of every
 // ingredient in its recipe (DESIGN.md §3.1). Returns (material HPP, total HPP).
 pub fn compute_product_hpp(conn: &Connection, product_id: &str) -> Result<(i64, i64), CoreError> {
     let unit_production_cost: i64 = conn
@@ -326,12 +335,16 @@ pub fn compute_product_hpp(conn: &Connection, product_id: &str) -> Result<(i64, 
         .optional()?
         .ok_or_else(|| invalid(format!("Produk {product_id} tidak ditemukan.")))?;
     let mut stmt = conn.prepare(
-        "SELECT r.usage_base_qty, m.current_unit_cost \
+        "SELECT r.usage_base_qty, m.purchase_price, m.conversion_factor \
          FROM product_recipes r JOIN raw_materials m ON m.id = r.material_id \
          WHERE r.product_id = ?1",
     )?;
     let rows = stmt.query_map(params![product_id], |row| {
-        Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?))
+        Ok((
+            row.get::<_, f64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
     })?;
     let mut ingredients = Vec::new();
     for row in rows {
@@ -414,30 +427,35 @@ fn read_product_with_hpp(conn: &Connection, product_id: &str) -> Result<ProductW
         .optional()?
         .ok_or_else(|| invalid(format!("Produk {product_id} tidak ditemukan.")))?;
     let mut stmt = conn.prepare(
-        "SELECT r.material_id, m.name, m.sku, m.base_unit_label, r.usage_base_qty, m.current_unit_cost \
+        "SELECT r.material_id, m.name, m.sku, m.base_unit_label, r.usage_base_qty, \
+         m.purchase_unit_label, m.purchase_price, m.conversion_factor \
          FROM product_recipes r JOIN raw_materials m ON m.id = r.material_id \
          WHERE r.product_id = ?1 ORDER BY m.name COLLATE NOCASE",
     )?;
     let rows = stmt.query_map(params![product_id], |row| {
         let usage_base_qty: f64 = row.get(4)?;
-        let unit_cost: i64 = row.get(5)?;
-        let line_cost = (usage_base_qty * unit_cost as f64).ceil() as i64;
+        let purchase_price: i64 = row.get(6)?;
+        let conversion_factor: f64 = row.get(7)?;
         Ok(RecipeLine {
             material_id: row.get(0)?,
             material_name: row.get(1)?,
             material_sku: row.get(2)?,
             base_unit_label: row.get(3)?,
             usage_base_qty,
-            unit_cost,
-            line_cost: line_cost.max(0),
+            purchase_unit_label: row.get(5)?,
+            purchase_price,
+            conversion_factor,
+            line_cost: recipe_line_cost(usage_base_qty, purchase_price, conversion_factor),
         })
     })?;
     let mut recipe = Vec::new();
     for row in rows {
         recipe.push(row?);
     }
-    let ingredients: Vec<(f64, i64)> =
-        recipe.iter().map(|line| (line.usage_base_qty, line.unit_cost)).collect();
+    let ingredients: Vec<(f64, i64, f64)> = recipe
+        .iter()
+        .map(|line| (line.usage_base_qty, line.purchase_price, line.conversion_factor))
+        .collect();
     let material_hpp = true_unit_hpp(&ingredients, 0);
     let total_hpp = material_hpp.saturating_add(unit_production_cost.max(0));
     let profit = gross_profit(selling_price, total_hpp);
@@ -646,7 +664,7 @@ pub fn upsert_product_recipe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hpp::weighted_average_unit_cost;
+    use crate::hpp::weighted_average_purchase_price;
     use crate::migrate::{open_database, run_migrations};
 
     fn test_db() -> rusqlite::Connection {
@@ -674,16 +692,16 @@ mod tests {
             base_unit_label: base_unit.to_string(),
             conversion_factor: factor,
             min_stock_base_qty: 0.0,
-            current_unit_cost: cost,
+            purchase_price: cost,
         }
     }
 
     fn seed_roti_bakar(conn: &mut Connection) -> (String, String, String, String) {
-        let roti = upsert_material(conn, &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 1500))
+        let roti = upsert_material(conn, &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 15_000))
             .expect("seed roti");
-        let mentega = upsert_material(conn, &material_input("MT-001", "Mentega", "Kg", "gram", 1000.0, 120))
+        let mentega = upsert_material(conn, &material_input("MT-001", "Mentega", "Kg", "gram", 1000.0, 120_000))
             .expect("seed mentega");
-        let cokelat = upsert_material(conn, &material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 200))
+        let cokelat = upsert_material(conn, &material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 200_000))
             .expect("seed cokelat");
         let product = upsert_product_recipe(
             conn,
@@ -710,7 +728,7 @@ mod tests {
         let mut conn = test_db();
         let created = upsert_material(
             &mut conn,
-            &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 1500),
+            &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 15_000),
         )
         .expect("create material");
         assert_eq!(created.stock_base_qty, 0.0);
@@ -720,10 +738,10 @@ mod tests {
         assert_eq!(listed[0].sku, "BR-001");
         let updated = upsert_material(
             &mut conn,
-            &RawMaterialInput { material_id: Some(created.id.clone()), ..material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 1600) },
+            &RawMaterialInput { material_id: Some(created.id.clone()), ..material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 16_000) },
         )
         .expect("update material");
-        assert_eq!(updated.current_unit_cost, 1600);
+        assert_eq!(updated.purchase_price, 16_000);
         assert_eq!(list_materials(&conn).expect("list again").len(), 1);
     }
 
@@ -781,11 +799,12 @@ mod tests {
     fn hpp_changes_when_material_cost_rises_after_purchase() {
         let mut conn = test_db();
         let (roti_id, _, _, product_id) = seed_roti_bakar(&mut conn);
-        // A purchase receipt brings 50 more slices at Rp 90.000 total:
-        // (100 x 1.500 + 90.000) / (100 + 50) = 1.600 per slice. M3 will
-        // write this cost; here the recalculation is what M2 must prove.
-        let new_cost = weighted_average_unit_cost(100.0, 1500, 50.0, 90_000);
-        assert_eq!(new_cost, 1600);
+        // A purchase receipt brings 5 more Pack (50 lembar) at Rp 90.000
+        // total: stock 100 lembar = 10 Pack at Rp 15.000, so the average
+        // harga beli becomes (10 x 15.000 + 90.000) / 15 = Rp 16.000/Pack.
+        // M3 writes this price; here the recalculation is what M2 proves.
+        let new_cost = weighted_average_purchase_price(100.0, 15_000, 10.0, 5.0, 90_000);
+        assert_eq!(new_cost, 16_000);
         upsert_material(
             &mut conn,
             &RawMaterialInput {
@@ -800,7 +819,7 @@ mod tests {
         assert_eq!(product.margin_pct, 26);
         assert!(!product.low_margin);
         // A sharper rise pushes the same product under the 20% threshold.
-        // Directly raise the chocolate cost instead: 25g x Rp 400.
+        // Directly raise the chocolate harga beli to Rp 400.000/Kg.
         let cokelat_id: String = conn
             .query_row(
                 "SELECT id FROM raw_materials WHERE sku = 'CK-001'",
@@ -812,12 +831,13 @@ mod tests {
             &mut conn,
             &RawMaterialInput {
                 material_id: Some(cokelat_id),
-                ..material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 400)
+                ..material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 400_000)
             },
         )
         .expect("raise chocolate cost");
         let product = get_product_with_hpp(&conn, &product_id).expect("read product again");
-        // 2 x 1.600 + 15 x 120 + 25 x 400 = 3.200 + 1.800 + 10.000.
+        // 2 lembar (Rp 16.000/10) + 15 g (Rp 120.000/Kg) + 25 g
+        // (Rp 400.000/Kg) = 3.200 + 1.800 + 10.000.
         assert_eq!(product.material_hpp, 15_000);
         assert_eq!(product.total_hpp, 16_000);
         assert_eq!(product.margin_pct, -6);
@@ -829,7 +849,7 @@ mod tests {
         let mut conn = test_db();
         let material = upsert_material(
             &mut conn,
-            &material_input("BH-001", "Bahan Uji", "Kg", "gram", 1000.0, 8000),
+            &material_input("BH-001", "Bahan Uji", "Kg", "gram", 1000.0, 8_000_000),
         )
         .expect("seed material");
         let product = upsert_product_recipe(
@@ -856,10 +876,10 @@ mod tests {
             &mut conn,
             &RawMaterialInput {
                 material_id: Some(material.id.clone()),
-                ..material_input("BH-001", "Bahan Uji", "Kg", "gram", 1000.0, 8100)
+                ..material_input("BH-001", "Bahan Uji", "Kg", "gram", 1000.0, 8_100_000)
             },
         )
-        .expect("raise cost to 8100");
+        .expect("raise harga beli to 8.100.000");
         let below = get_product_with_hpp(&conn, &product.id).expect("read product again");
         assert_eq!(below.margin_pct, 19);
         assert!(below.low_margin);
@@ -961,7 +981,7 @@ mod tests {
             &mut conn,
             &RawMaterialInput {
                 material_id: Some(roti_id),
-                ..material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 2000)
+                ..material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 20_000)
             },
         )
         .expect("raise roti cost");
@@ -974,24 +994,22 @@ mod tests {
 
     #[test]
     fn recipe_line_cost_is_qty_times_per_unit_price() {
-        // M7 lesson (Arjuna's device test): the recipe math was always
-        // qty x PER-UNIT price, but the material form did not say so
-        // clearly — Kopi and Susu were entered at pack-total prices and
-        // the HPP exploded to Rp 2.300.000. The computation below is
-        // unchanged; the M7 fix is UI clarity (the form now labels the
-        // price "Harga per <satuan dasar>" and shows the per-line
-        // breakdown "qty x unit price = line total"). Stored prices are
-        // never rewritten by the app — they must be re-entered as
-        // per-unit prices.
+        // M12 (Arjuna, 2026-12-16): the material price is the HARGA BELI
+        // per purchase unit — what the user pays — and the line cost
+        // divides by the conversion factor: ceil(qty x harga beli /
+        // factor). Users never enter a per-gram/per-ml price. (M7 had
+        // tried labelling the per-base-unit price clearly; entering
+        // pack totals still exploded HPP to Rp 2.300.000, and a galon
+        // of water has no sane whole-Rupiah per-ml price at all.)
         let mut conn = test_db();
         let kopi = upsert_material(
             &mut conn,
-            &material_input("KP-001", "Kopi", "Kg", "gram", 1000.0, 400),
+            &material_input("KP-001", "Kopi", "Kg", "gram", 1000.0, 400_000),
         )
         .expect("seed kopi");
         let susu = upsert_material(
             &mut conn,
-            &material_input("SS-001", "Susu Full Cream", "Liter", "ml", 1000.0, 22),
+            &material_input("SS-001", "Susu Full Cream", "Liter", "ml", 1000.0, 22_000),
         )
         .expect("seed susu");
         let product = upsert_product_recipe(
@@ -1011,16 +1029,16 @@ mod tests {
         )
         .expect("seed product");
         let read = get_product_with_hpp(&conn, &product.id).expect("read product");
-        // Per-line breakdown: 18 g x Rp 400 = Rp 7.200; 150 ml x Rp 22 =
-        // Rp 3.300; material HPP Rp 10.500.
+        // Per-line breakdown from harga beli: 18 g of Rp 400.000/Kg =
+        // Rp 7.200; 150 ml of Rp 22.000/Liter = Rp 3.300; HPP Rp 10.500.
         assert_eq!(read.recipe.len(), 2);
         let kopi_line = read.recipe.iter().find(|l| l.material_id == kopi.id).expect("kopi line");
         assert_eq!(kopi_line.usage_base_qty, 18.0);
-        assert_eq!(kopi_line.unit_cost, 400);
+        assert_eq!(kopi_line.purchase_price, 400_000);
         assert_eq!(kopi_line.line_cost, 7200);
         let susu_line = read.recipe.iter().find(|l| l.material_id == susu.id).expect("susu line");
         assert_eq!(susu_line.usage_base_qty, 150.0);
-        assert_eq!(susu_line.unit_cost, 22);
+        assert_eq!(susu_line.purchase_price, 22_000);
         assert_eq!(susu_line.line_cost, 3300);
         assert_eq!(read.material_hpp, 10_500);
         assert_eq!(read.total_hpp, 10_500);
@@ -1072,6 +1090,7 @@ mod tests {
             "unitCost",
             "lineCost",
             "currentUnitCost",
+            "purchasePrice",
         ] {
             assert!(
                 !json.contains(forbidden),

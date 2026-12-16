@@ -849,18 +849,18 @@ mod tests {
             base_unit_label: base_unit.to_string(),
             conversion_factor: factor,
             min_stock_base_qty: 0.0,
-            current_unit_cost: cost,
+            purchase_price: cost,
         }
     }
 
     // Same verified example as M2/M3: Roti Bakar Cokelat, Rp 15.000 selling
     // price, True HPP Rp 10.800, margin 28%.
     fn seed_roti_bakar(conn: &mut Connection) -> (String, String, String, String) {
-        let roti = upsert_material(conn, &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 1500))
+        let roti = upsert_material(conn, &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 15_000))
             .expect("seed roti");
-        let mentega = upsert_material(conn, &material_input("MT-001", "Mentega", "Kg", "gram", 1000.0, 120))
+        let mentega = upsert_material(conn, &material_input("MT-001", "Mentega", "Kg", "gram", 1000.0, 120_000))
             .expect("seed mentega");
-        let cokelat = upsert_material(conn, &material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 200))
+        let cokelat = upsert_material(conn, &material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 200_000))
             .expect("seed cokelat");
         let product = upsert_product_recipe(
             conn,
@@ -1343,12 +1343,12 @@ mod tests {
         let mut conn = test_db();
         let kopi = upsert_material(
             &mut conn,
-            &material_input("KP-001", "Kopi", "Kg", "gram", 1000.0, 100),
+            &material_input("KP-001", "Kopi", "Kg", "gram", 1000.0, 100_000),
         )
         .expect("seed kopi");
         let susu = upsert_material(
             &mut conn,
-            &material_input("SS-001", "Susu Full Cream", "L", "ml", 1000.0, 20),
+            &material_input("SS-001", "Susu Full Cream", "L", "ml", 1000.0, 20_000),
         )
         .expect("seed susu");
         let product = upsert_product_recipe(

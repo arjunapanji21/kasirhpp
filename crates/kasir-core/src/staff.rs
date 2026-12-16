@@ -17,7 +17,11 @@ use crate::auth::{hash_pin, validate_pin_format};
 use crate::{license, CoreError};
 
 /// A staff account as the UI shows it. PIN hashes are never exposed.
+/// camelCase is load-bearing: without it the login page read
+/// `isActive` as undefined, filtered out every user, and dead-ended at
+/// "Belum ada pengguna aktif" on Arjuna's phone (2026-12-16).
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StaffUser {
     pub id: String,
     pub full_name: String,
@@ -268,5 +272,25 @@ mod tests {
             create_cashier(&mut conn, &format!("Kasir {i}"), "112233").expect("create");
         }
         assert!(!can_add_cashier(&conn, true).expect("pro full"));
+    }
+
+    #[test]
+    fn staff_user_json_has_the_keys_the_frontend_reads() {
+        // Regression (2026-12-16): StaffUser serialised snake_case, so
+        // LoginPage's `u.isActive` filter removed every user and the
+        // app dead-ended after onboarding. The frontend reads fullName,
+        // isActive, createdAt.
+        let user = StaffUser {
+            id: "u1".to_string(),
+            full_name: "Arjuna".to_string(),
+            role: "OWNER".to_string(),
+            is_active: true,
+            created_at: "2026-12-16T00:00:00.000Z".to_string(),
+        };
+        let json = serde_json::to_string(&user).expect("serialise staff user");
+        assert!(json.contains("\"fullName\":\"Arjuna\""), "{json}");
+        assert!(json.contains("\"isActive\":true"), "{json}");
+        assert!(json.contains("\"createdAt\":"), "{json}");
+        assert!(!json.contains("is_active"), "{json}");
     }
 }
