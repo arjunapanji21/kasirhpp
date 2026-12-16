@@ -11,9 +11,11 @@ right after init, before the release build.
 
 keystore.properties (written by the workflow step, never committed)
 lives at gen/android/keystore.properties and holds four keys:
-storePassword, keyPassword, keyAlias, storeFile. Our keystore has
-different store/key passwords, so the block below reads both (the
-official docs' single `password` key would not work here).
+storePassword, keyPassword, keyAlias, storeFile. The keystore is
+PKCS12, where keytool ignores a distinct -keypass: the key is encrypted
+with the store password, so the workflow writes keyPassword equal to
+storePassword (run #56 failed with "Given final block not properly
+padded" when a distinct key password was supplied).
 
 Every anchor must match exactly once; any miss exits non-zero so a
 template change fails CI loudly instead of shipping unsigned again.
