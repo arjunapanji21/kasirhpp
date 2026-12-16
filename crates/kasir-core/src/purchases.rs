@@ -18,7 +18,7 @@
 // which stores the computed unit cost of every past purchase per material.
 
 use crate::catalog::recalculate_products_for_materials;
-use crate::hpp::weighted_average_unit_cost;
+use crate::hpp::{derived_unit_cost, weighted_average_purchase_price};
 use crate::ledger::{insert_journal, JournalLine, JournalSource};
 use crate::CoreError;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -299,14 +299,14 @@ pub fn create_purchase_receipt(
     )?;
     let mut material_ids: Vec<String> = Vec::new();
     for item in &input.items {
-        let (conversion_factor, stock_base_qty, current_unit_cost, is_active): (
+        let (conversion_factor, stock_base_qty, purchase_price, is_active): (
             f64,
             f64,
             i64,
             i64,
         ) = tx
             .query_row(
-                "SELECT conversion_factor, stock_base_qty, current_unit_cost, is_active \
+                "SELECT conversion_factor, stock_base_qty, purchase_price, is_active \
                  FROM raw_materials WHERE id = ?1",
                 params![item.material_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -320,12 +320,17 @@ pub fn create_purchase_receipt(
         if !converted_base_qty.is_finite() || converted_base_qty <= 0.0 {
             return Err(invalid("Jumlah beli setelah konversi satuan harus lebih dari 0."));
         }
-        let new_unit_cost = weighted_average_unit_cost(
+        // M12: the average is kept in harga-beli terms (Rupiah per
+        // purchase unit); the per-base-unit figure is only a derived
+        // cache for movement/receipt snapshots.
+        let new_purchase_price = weighted_average_purchase_price(
             stock_base_qty,
-            current_unit_cost,
-            converted_base_qty,
+            purchase_price,
+            conversion_factor,
+            item.purchased_qty,
             item.line_total_cost,
         );
+        let new_unit_cost = derived_unit_cost(new_purchase_price, conversion_factor);
         let new_stock = stock_base_qty + converted_base_qty;
         tx.execute(
             "INSERT INTO purchase_receipt_items (id, purchase_id, material_id, purchased_qty, \
@@ -342,9 +347,10 @@ pub fn create_purchase_receipt(
             ],
         )?;
         tx.execute(
-            "UPDATE raw_materials SET stock_base_qty = ?1, current_unit_cost = ?2, \
-             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?3",
-            params![new_stock, new_unit_cost, item.material_id],
+            "UPDATE raw_materials SET stock_base_qty = ?1, purchase_price = ?2, \
+             current_unit_cost = ?3, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?4",
+            params![new_stock, new_purchase_price, new_unit_cost, item.material_id],
         )?;
         tx.execute(
             "INSERT INTO inventory_movements (id, material_id, movement_type, reference_id, \
@@ -747,18 +753,18 @@ mod tests {
             base_unit_label: base_unit.to_string(),
             conversion_factor: factor,
             min_stock_base_qty: 0.0,
-            current_unit_cost: cost,
+            purchase_price: cost,
         }
     }
 
     // Same verified example as M2: Roti Bakar Cokelat, Rp 15.000 selling
     // price, True HPP Rp 10.800, margin 28%.
     fn seed_roti_bakar(conn: &mut Connection) -> (String, String, String, String) {
-        let roti = upsert_material(conn, &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 1500))
+        let roti = upsert_material(conn, &material_input("BR-001", "Roti Tawar Kupas", "Pack", "lembar", 10.0, 15_000))
             .expect("seed roti");
-        let mentega = upsert_material(conn, &material_input("MT-001", "Mentega", "Kg", "gram", 1000.0, 120))
+        let mentega = upsert_material(conn, &material_input("MT-001", "Mentega", "Kg", "gram", 1000.0, 120_000))
             .expect("seed mentega");
-        let cokelat = upsert_material(conn, &material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 200))
+        let cokelat = upsert_material(conn, &material_input("CK-001", "Selai Cokelat", "Kg", "gram", 1000.0, 200_000))
             .expect("seed cokelat");
         let product = upsert_product_recipe(
             conn,
@@ -823,7 +829,7 @@ mod tests {
         let mut conn = test_db();
         let (roti_id, _, _, product_id) = seed_roti_bakar(&mut conn);
         // First receipt: 10 Pack x 10 lembar = 100 lembar at Rp 150.000,
-        // so the unit cost stays Rp 1.500 and stock becomes 100.
+        // so the harga beli stays Rp 15.000/Pack and stock becomes 100.
         let first = create_purchase_receipt(
             &mut conn,
             &PurchaseReceiptInput {
@@ -840,14 +846,14 @@ mod tests {
         assert_eq!(first.items[0].computed_unit_cost, 1500);
         let (stock, cost): (f64, i64) = conn
             .query_row(
-                "SELECT stock_base_qty, current_unit_cost FROM raw_materials WHERE id = ?1",
+                "SELECT stock_base_qty, purchase_price FROM raw_materials WHERE id = ?1",
                 params![roti_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("read material after first purchase");
-        assert_eq!((stock, cost), (100.0, 1500));
-        // Second receipt, the M2 weighted-average case: 50 more slices at
-        // Rp 90.000 total -> (100 x 1.500 + 90.000) / 150 = Rp 1.600.
+        assert_eq!((stock, cost), (100.0, 15_000));
+        // Second receipt, the weighted-average case: 5 more Pack at
+        // Rp 90.000 total -> (10 x 15.000 + 90.000) / 15 = Rp 16.000/Pack.
         let second = create_purchase_receipt(
             &mut conn,
             &PurchaseReceiptInput {
@@ -863,13 +869,14 @@ mod tests {
         assert_eq!(second.items[0].computed_unit_cost, 1600);
         let (stock, cost): (f64, i64) = conn
             .query_row(
-                "SELECT stock_base_qty, current_unit_cost FROM raw_materials WHERE id = ?1",
+                "SELECT stock_base_qty, purchase_price FROM raw_materials WHERE id = ?1",
                 params![roti_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("read material after second purchase");
-        assert_eq!((stock, cost), (150.0, 1600));
-        // HPP cascade: 2 x 1.600 + 15 x 120 + 25 x 200 = 10.000 material,
+        assert_eq!((stock, cost), (150.0, 16_000));
+        // HPP cascade: 2 lembar (16.000/10) + 15 g (120.000/Kg) + 25 g
+        // (200.000/Kg) = 10.000 material,
         // 11.000 total, margin 26% on Rp 15.000.
         let product = get_product_with_hpp(&conn, &product_id).expect("read product");
         assert_eq!(product.material_hpp, 10_000);
@@ -994,12 +1001,12 @@ mod tests {
         assert_eq!(count(&conn, "inventory_movements"), 0);
         let (stock, cost): (f64, i64) = conn
             .query_row(
-                "SELECT stock_base_qty, current_unit_cost FROM raw_materials WHERE id = ?1",
+                "SELECT stock_base_qty, purchase_price FROM raw_materials WHERE id = ?1",
                 params![roti_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("read material");
-        assert_eq!((stock, cost), (0.0, 1500));
+        assert_eq!((stock, cost), (0.0, 15_000));
     }
 
     #[test]

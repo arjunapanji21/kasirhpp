@@ -168,7 +168,13 @@ export default function App() {
   }
 
   if (phase === "login") {
-    return <LoginPage storeName={storeName} onLoggedIn={handleLoggedIn} />;
+    return (
+      <LoginPage
+        storeName={storeName}
+        onLoggedIn={handleLoggedIn}
+        onNeedsOnboarding={() => setPhase("needs-onboarding")}
+      />
+    );
   }
 
   const isOwner = session?.role === "OWNER";

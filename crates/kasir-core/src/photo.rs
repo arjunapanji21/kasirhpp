@@ -325,7 +325,7 @@ mod tests {
                 base_unit_label: "g".to_string(),
                 conversion_factor: 1000.0,
                 min_stock_base_qty: 0.0,
-                current_unit_cost: 100,
+                purchase_price: 100_000,
             },
         )
         .expect("material");

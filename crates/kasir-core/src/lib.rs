@@ -36,7 +36,7 @@ pub use catalog::{
     RecipeIngredientInput, RecipeLine,
 };
 pub use error::CoreError;
-pub use hpp::{gross_profit, is_low_margin, margin_pct, true_unit_hpp, weighted_average_unit_cost};
+pub use hpp::{derived_unit_cost, gross_profit, is_low_margin, margin_pct, recipe_line_cost, true_unit_hpp, weighted_average_purchase_price};
 pub use ledger::{insert_journal, post_journal, validate_balanced, JournalLine, JournalSource};
 pub use migrate::{open_database, run_migrations, user_version};
 pub use pdf::{build_pdf, export_report_pdf, format_rupiah, report_pdf_bytes, PdfExportResult, PdfLine};

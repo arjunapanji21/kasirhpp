@@ -118,7 +118,7 @@ function MaterialForm({
   const [minStock, setMinStock] = useState(
     initial ? String(initial.minStockBaseQty) : "",
   );
-  const [unitCost, setUnitCost] = useState(initial?.currentUnitCost ?? 0);
+  const [purchasePrice, setPurchasePrice] = useState(initial?.purchasePrice ?? 0);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -148,7 +148,7 @@ function MaterialForm({
       baseUnitLabel: baseUnit.trim(),
       conversionFactor: factor,
       minStockBaseQty: min,
-      currentUnitCost: unitCost,
+      purchasePrice,
     };
     try {
       await hppUpsertMaterial(input);
@@ -240,27 +240,30 @@ function MaterialForm({
         </Field>
       </div>
       <RupiahField
-        label={`Harga per 1 ${baseUnit.trim() || "satuan dasar"}`}
-        value={unitCost}
-        onChange={setUnitCost}
+        label={`Harga beli per 1 ${purchaseUnit.trim() || "satuan beli"}`}
+        value={purchasePrice}
+        onChange={setPurchasePrice}
       />
       <p className="text-xs leading-4 text-text-secondary">
-        Isi dengan harga PER 1 {baseUnit.trim() || "satuan dasar"} — bukan harga
-        per {purchaseUnit.trim() || "satuan beli"}. Harga ini yang dikalikan
-        jumlah pakai di resep untuk menghitung HPP.
+        Isi dengan harga yang dibayar untuk 1{" "}
+        {purchaseUnit.trim() || "satuan beli"} — bukan harga per{" "}
+        {baseUnit.trim() || "satuan pakai"}. Modal per{" "}
+        {baseUnit.trim() || "satuan pakai"} di resep dihitung otomatis dari
+        harga beli ini dibagi faktor konversi.
         {Number.isFinite(Number.parseFloat(conversionFactor)) &&
           Number.parseFloat(conversionFactor) > 0 &&
-          unitCost > 0 && (
+          purchasePrice > 0 && (
             <>
               {" "}
-              Periksa: 1 {purchaseUnit.trim() || "satuan beli"} ={" "}
+              Modal per 1 {baseUnit.trim() || "satuan pakai"} ≈{" "}
               <span className="numeric">
-                {formatRupiah(
-                  Math.round(unitCost * Number.parseFloat(conversionFactor)),
+                Rp{" "}
+                {(purchasePrice / Number.parseFloat(conversionFactor)).toLocaleString(
+                  "id-ID",
+                  { maximumFractionDigits: 2 },
                 )}
               </span>
-              . Bila angka ini tidak masuk akal dibanding harga beli yang
-              dibayar, harga per satuan di atas salah isi.
+              .
             </>
           )}
       </p>
@@ -359,15 +362,16 @@ function ProductEditor({
     setPhotoError(null);
   }
 
-  // Live preview uses the same formula as Rust (DESIGN.md §3.1): each
-  // recipe line is ceiled, then the production cost is added.
+  // Live preview uses the same formula as Rust (DESIGN.md §3.1, M12):
+  // each line is ceil(qty x harga beli / faktor konversi), then the
+  // production cost is added.
   const preview = useMemo(() => {
     let materialHpp = 0;
     for (const line of lines) {
       const material = materials.find((m) => m.id === line.materialId);
       const qty = Number.parseFloat(line.usageQty);
       if (!material || !Number.isFinite(qty) || qty <= 0) continue;
-      materialHpp += Math.ceil(qty * material.currentUnitCost);
+      materialHpp += Math.ceil((qty * material.purchasePrice) / material.conversionFactor);
     }
     const totalHpp = materialHpp + unitProductionCost;
     const profit = sellingPrice - totalHpp;
@@ -655,13 +659,15 @@ function ProductEditor({
                   {material && line.usageQty !== "" && (
                     <p className="numeric mt-1 text-xs leading-4 text-text-secondary">
                       {formatQty(Number.parseFloat(line.usageQty || "0"))}{" "}
-                      {material.baseUnitLabel} ×{" "}
-                      {formatRupiah(material.currentUnitCost)} ={" "}
+                      {material.baseUnitLabel} dari{" "}
+                      {formatRupiah(material.purchasePrice)}/
+                      {material.purchaseUnitLabel} ={" "}
                       <span className="font-semibold text-text-primary">
                         {formatRupiah(
                           Math.ceil(
-                            Number.parseFloat(line.usageQty || "0") *
-                              material.currentUnitCost,
+                            (Number.parseFloat(line.usageQty || "0") *
+                              material.purchasePrice) /
+                              material.conversionFactor,
                           ),
                         )}
                       </span>
@@ -860,10 +866,10 @@ export default function ProductsPage() {
                         </span>
                         <span className="text-sm leading-5">
                           <span className="font-medium text-text-secondary">
-                            Harga per 1 {m.baseUnitLabel}{" "}
+                            Harga beli per 1 {m.purchaseUnitLabel}{" "}
                           </span>
                           <span className="numeric font-semibold">
-                            {formatRupiah(m.currentUnitCost)}
+                            {formatRupiah(m.purchasePrice)}
                           </span>
                         </span>
                         {lowStock && (

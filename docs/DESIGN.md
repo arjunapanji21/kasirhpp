@@ -27,7 +27,7 @@
 3. **Domain & Accounting Engine (Rust Core):**
    - **Integer Financial Engine (`i64`):** All monetary values are stored and calculated in whole Rupiah (`i64`) to eliminate floating-point rounding drift.
    - **Double-Entry Ledger Engine:** Automatically translates every business event (Opening Balance, Material Purchase, Operational Expense, POS Sale, Sale Void, Owner Capital/Drawing) into balanced `journal_headers` + `journal_lines` entries (`SUM(debit) == SUM(credit)`).
-   - **Dynamic HPP Calculator:** Recalculates ingredient weighted-average unit costs on every purchase receipt and computes live product `True Unit HPP` (`Material BOM Cost + Unit Production Cost`).
+   - **Dynamic HPP Calculator:** Recalculates ingredient weighted-average harga beli (price per purchase unit) on every purchase receipt and computes live product `True Unit HPP` (`Material BOM Cost + Unit Production Cost`).
 4. **Persistence & Security Layer (SQLite WAL + Android Keystore):**
    - Embedded **SQLite 3** configured with `journal_mode = WAL`, `foreign_keys = ON`, and `synchronous = FULL`.
    - **Android Keystore** via Rust JNI bridge stores the device backup recovery key, active `Ed25519`-verified Pro license payload, and session signing secret.
@@ -57,16 +57,19 @@
 
 ### 3.1 Deterministic Financial & HPP Formulas
 
-1. **Weighted-Average Ingredient Unit Cost (`PUR`):**
-   When purchasing quantity $Q_{in}$ of a raw material at total line cost $C_{in}$ (converted to base recipe units, e.g., grams or slices):
-   $$\text{NewUnitCost} = \left\lfloor \frac{(Q_{prev} \times \text{UnitCost}_{prev}) + C_{in}}{Q_{prev} + Q_{in}} \right\rfloor$$
-   *(If $Q_{prev} \le 0$, $\text{NewUnitCost} = \lfloor C_{in} / Q_{in} \rfloor$.)*
+1. **Material Cost Basis — Harga Beli (M12, 2026-12-16):**
+   A raw material's price is its **harga beli per purchase unit** (`purchase_price`, Rupiah per Galon/Kg/Pack) — what the user pays and knows. The user never enters a per-smallest-unit (per ml/gram) price. `current_unit_cost` remains only as a derived cache `round(purchase_price / conversion_factor)` for inventory-movement snapshots; HPP never reads it.
 
-2. **True Product Unit HPP (`HPP`):**
-   For product $P$ with Bill of Materials items $i \in \{1..n\}$ and direct unit production cost $C_{prod}$ (e.g., LPG/electricity/assembly labor per 1 pcs):
-   $$\text{TrueUnitHPP}(P) = \left( \sum_{i=1}^{n} \lceil \text{Qty}_i \times \text{CurrentUnitCost}_i \rceil \right) + C_{prod}$$
+2. **Weighted-Average Harga Beli (`PUR`):**
+   When purchasing $Q_{in}$ purchase units of a raw material at total line cost $C_{in}$, with previous stock $Q_{prev}$ purchase units (stock in base units / conversion factor) at harga beli $P_{prev}$:
+   $$\text{NewPurchasePrice} = \left\lfloor \frac{(Q_{prev} \times P_{prev}) + C_{in}}{Q_{prev} + Q_{in}} \right\rceil$$
+   *(Rounded to the nearest Rupiah. If $Q_{prev} \le 0$, $\text{NewPurchasePrice} = \lfloor C_{in} / Q_{in} \rceil$.)*
 
-3. **Double-Entry Auto-Posting Matrix:**
+3. **True Product Unit HPP (`HPP`):**
+   For product $P$ with Bill of Materials items $i \in \{1..n\}$ (usage $\text{Qty}_i$ in base units, harga beli $\text{PurchasePrice}_i$, conversion factor $\text{Factor}_i$) and direct unit production cost $C_{prod}$ (e.g., LPG/electricity/assembly labor per 1 pcs):
+   $$\text{TrueUnitHPP}(P) = \left( \sum_{i=1}^{n} \left\lceil \frac{\text{Qty}_i \times \text{PurchasePrice}_i}{\text{Factor}_i} \right\rceil \right) + C_{prod}$$
+
+4. **Double-Entry Auto-Posting Matrix:**
 
 | Business Event | Debit Account (`+`) | Credit Account (`-`) | Amount Formula |
 | :--- | :--- | :--- | :--- |
