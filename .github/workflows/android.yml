@@ -19,9 +19,20 @@ name: Android APK
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag rilis GitHub, mis. v0.1.0 (kosongkan untuk build saja tanpa publish)"
+        required: false
+        type: string
+
+# The publish step creates a GitHub Release with the signed APK
+# attached, which needs write access to repository contents.
+permissions:
+  contents: write
 
 jobs:
   android:
@@ -162,3 +173,28 @@ jobs:
             apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
             apps/kasirhpp/src-tauri/gen/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      # Publish the signed APK as a GitHub Release asset (public,
+      # permanent download link, no login needed) instead of leaving
+      # it only as an expiring Actions artifact. Runs when a v* tag
+      # is pushed, or when workflow_dispatch is given a release_tag.
+      # The APK reaching this step has already passed the apksigner
+      # verify step above.
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name '*.apk' | head -1)
+          echo "Publishing $APK as KasirHPP $RELEASE_TAG"
+          NOTES="KasirHPP $RELEASE_TAG — APK Android release bertanda tangan (universal, semua ABI).
+
+          Instal: download app-universal-release.apk lalu buka di HP Android. Jika sebelumnya memasang versi debug, uninstall dulu (beda tanda tangan)."
+          gh release create "$RELEASE_TAG" "$APK" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "KasirHPP $RELEASE_TAG" \
+            --notes "$NOTES" \
+          || gh release upload "$RELEASE_TAG" "$APK" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
