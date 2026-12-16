@@ -6,6 +6,8 @@
 // in again, which is the honest behaviour for a shared shop device.
 // The user list is read with staff_list_staff, which the RBAC guard
 // allows while no session exists — exactly when this page is shown.
+// StaffUser serialises camelCase (fullName/isActive); the snake_case
+// bug that hid every user here was fixed in M12 (2026-12-16).
 import { useEffect, useState } from "react";
 import { Lock, User } from "lucide-react";
 import { authLoginPin, staffListStaff } from "../lib/ipc";
@@ -15,9 +17,10 @@ import type { SessionContext, StaffUser } from "../../../../packages/shared/src/
 interface LoginPageProps {
   storeName: string | null;
   onLoggedIn: (session: SessionContext) => void;
+  onNeedsOnboarding: () => void;
 }
 
-export default function LoginPage({ storeName, onLoggedIn }: LoginPageProps) {
+export default function LoginPage({ storeName, onLoggedIn, onNeedsOnboarding }: LoginPageProps) {
   const [users, setUsers] = useState<StaffUser[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedUserId, setSelectedUserId] = useState("");
@@ -100,8 +103,16 @@ export default function LoginPage({ storeName, onLoggedIn }: LoginPageProps) {
         ) : users.length === 0 ? (
           <div className="mt-6 rounded-xl border border-border-subtle bg-bg-surface p-4">
             <p className="text-sm font-medium leading-5 text-text-secondary">
-              Belum ada pengguna aktif. Selesaikan onboarding terlebih dahulu.
+              Belum ada pengguna aktif. Selesaikan onboarding terlebih dahulu
+              untuk membuat akun Pemilik.
             </p>
+            <button
+              type="button"
+              onClick={onNeedsOnboarding}
+              className="mt-3 min-h-12 w-full rounded-xl bg-brand-primary text-sm font-semibold text-brand-on-primary"
+            >
+              Mulai Onboarding
+            </button>
           </div>
         ) : (
           <form onSubmit={handleLogin} className="mt-6 flex flex-col gap-3">
