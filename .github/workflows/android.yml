@@ -112,15 +112,19 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         # Official Tauri method: keystore.properties in gen/android plus
-        # a signingConfigs block in app/build.gradle.kts. Our keystore
-        # has different store/key passwords, hence four property keys.
+        # a signingConfigs block in app/build.gradle.kts.
+        # PKCS12 keystore (run #56, 2026-12-16): keytool ignores a distinct
+        # -keypass for PKCS12, so the key inside is encrypted with the
+        # STORE password. Writing the separate ANDROID_KEY_PASSWORD secret
+        # as keyPassword made Gradle fail at :app:packageUniversalRelease
+        # with KeytoolException "Given final block not properly padded".
+        # keyPassword must therefore equal storePassword here.
         run: |
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/kasirhpp-release.keystore"
           {
             echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
-            echo "keyPassword=$ANDROID_KEY_PASSWORD"
+            echo "keyPassword=$ANDROID_KEYSTORE_PASSWORD"
             echo "keyAlias=$ANDROID_KEY_ALIAS"
             echo "storeFile=$RUNNER_TEMP/kasirhpp-release.keystore"
           } > src-tauri/gen/android/keystore.properties
