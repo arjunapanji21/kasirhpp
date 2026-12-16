@@ -1,12 +1,18 @@
 # KasirHPP — Android APK build (Tauri v2 Mobile)
 # Runs on every push to main and on manual dispatch.
 # Builds the debug APK and uploads it as an artifact.
-# Release signing: the release APK is signed with the release keystore
-# stored as GitHub Actions secrets (ANDROID_KEYSTORE_BASE64,
-# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD).
-# The keystore was generated 2026-12-12 (alias kasirhpp, RSA 2048,
-# validity 10000 days); its backup lives with the project owner —
-# NEVER commit the keystore file to the repo.
+# Release signing: Tauri v2 has NO TAURI_ANDROID_* signing env vars —
+# run #53 silently produced app-universal-release-unsigned.apk because
+# of that wrong assumption (found 2026-12-16 on a real phone). The
+# official method is gen/android/keystore.properties + a signingConfigs
+# block in gen/android/app/build.gradle.kts. gen/android is generated
+# in CI and not committed, so the "Configure release signing" step
+# writes keystore.properties from the ANDROID_KEYSTORE_* secrets and
+# patches build.gradle.kts via .github/scripts/patch-android-signing.py
+# before the release build; a verify step then fails the job if the
+# APK is unsigned. The keystore was generated 2026-12-12 (alias
+# kasirhpp, RSA 2048, validity 10000 days); its backup lives with the
+# project owner — NEVER commit the keystore or keystore.properties.
 
 name: Android APK
 
@@ -100,21 +106,46 @@ jobs:
       # Runs on push to main and manual dispatch only. Pull requests from
       # forks cannot read repository secrets, so signing is impossible
       # there and these steps are skipped.
-      - name: Decode release keystore
+      - name: Configure release signing
         if: github.event_name != 'pull_request'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        # Official Tauri method: keystore.properties in gen/android plus
+        # a signingConfigs block in app/build.gradle.kts. Our keystore
+        # has different store/key passwords, hence four property keys.
         run: |
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/kasirhpp-release.keystore"
-          echo "TAURI_ANDROID_KEYSTORE_PATH=${{ runner.temp }}/kasirhpp-release.keystore" >> "$GITHUB_ENV"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/kasirhpp-release.keystore"
+          {
+            echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+            echo "keyPassword=$ANDROID_KEY_PASSWORD"
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "storeFile=$RUNNER_TEMP/kasirhpp-release.keystore"
+          } > src-tauri/gen/android/keystore.properties
+          python3 "$GITHUB_WORKSPACE/.github/scripts/patch-android-signing.py" src-tauri/gen/android/app/build.gradle.kts
 
       - name: Build release APK
         if: github.event_name != 'pull_request'
-        env:
-          TAURI_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          TAURI_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          TAURI_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         # `tauri android build --apk` builds the RELEASE APK (universal
         # variant, same as the debug one). Without --apk it builds an AAB.
+        # Signing comes from the keystore.properties + signingConfigs
+        # wiring above; a signed output is app-universal-release.apk,
+        # an unsigned one app-universal-release-unsigned.apk.
         run: npx tauri android build --apk
+
+      - name: Verify release APK signature
+        if: github.event_name != 'pull_request'
+        # Fail loudly instead of ever shipping an unsigned "release"
+        # again (run #53 did exactly that, silently).
+        run: |
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name '*.apk' | head -1)
+          echo "Release APK: $APK"
+          case "$APK" in
+            *unsigned*) echo "::error::Release APK is UNSIGNED: $APK"; exit 1 ;;
+          esac
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK"
 
       - name: Upload release APK
         if: github.event_name != 'pull_request'
