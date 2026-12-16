@@ -86,7 +86,7 @@ export interface RawMaterial {
   conversionFactor: number;
   stockBaseQty: number;
   minStockBaseQty: number;
-  currentUnitCost: number; // i64 Rupiah per base unit
+  purchasePrice: number; // i64 Rupiah per 1 purchase unit (harga beli, M12)
   isActive: boolean;
 }
 
@@ -98,7 +98,7 @@ export interface RawMaterialInput {
   baseUnitLabel: string;
   conversionFactor: number;
   minStockBaseQty: number;
-  currentUnitCost: number; // i64 Rupiah per base unit
+  purchasePrice: number; // i64 Rupiah per 1 purchase unit (harga beli)
 }
 
 export interface ProductCategory {
@@ -112,8 +112,10 @@ export interface RecipeLine {
   materialSku: string;
   baseUnitLabel: string;
   usageBaseQty: number;
-  unitCost: number; // i64 Rupiah
-  lineCost: number; // i64 Rupiah, ceil(usage x unit cost)
+  purchaseUnitLabel: string;
+  purchasePrice: number; // i64 Rupiah per purchase unit (harga beli)
+  conversionFactor: number;
+  lineCost: number; // i64 Rupiah, ceil(usage x purchasePrice / conversionFactor)
 }
 
 export interface ProductWithHpp {
